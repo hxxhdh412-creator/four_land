@@ -517,3 +517,42 @@ test("Facebook Studio API handler supports multi-channel group-pool and random m
   assert.equal(rotPayload.actorKeys.length, 3);
   assert.equal(pubCall.out.body.data.channelCount, 3);
 });
+
+test("Facebook Studio draft filters out expired 404 zdn.vn URLs while keeping valid Supabase and alive zdn.vn URLs", async () => {
+  const handler = createHandler({
+    requireCmsImpl: async () => ({ id: "usr-admin-01", role: "super_admin" }),
+    request: async () => ({
+      data: [{
+        property_id: "BDS-ZDN-MIX",
+        address: "10 Phạm Văn Đồng, Bình Thạnh",
+        district: "Bình Thạnh",
+        street: "Phạm Văn Đồng",
+        property_type: "Nhà thuê",
+        price_text: "40 triệu/tháng",
+        property_images: [
+          { public_url: "https://ehxyooqncswklijutcgc.supabase.co/storage/v1/object/public/property-images/BDS-1/1.jpg" },
+          { public_url: "https://photo-stal-22.zdn.vn/gr/jpg/dead/expired.jpg" },
+          { public_url: "https://photo-stal-10.zdn.vn/gr/jpg/alive/ok.jpg" }
+        ]
+      }]
+    }),
+    imageFetchImpl: async (url) => ({
+      ok: !url.includes("/dead/"),
+      status: url.includes("/dead/") ? 404 : 200
+    })
+  });
+
+  let statusCode = 0;
+  let jsonBody = null;
+  const res = {
+    status(c) { statusCode = c; return this; },
+    json(b) { jsonBody = b; return this; }
+  };
+
+  await handler({ method: "POST", body: { action: "draft", propertyId: "BDS-ZDN-MIX" }, headers: {} }, res);
+  assert.equal(statusCode, 200);
+  assert.deepEqual(jsonBody.data.images, [
+    "https://ehxyooqncswklijutcgc.supabase.co/storage/v1/object/public/property-images/BDS-1/1.jpg",
+    "https://photo-stal-10.zdn.vn/gr/jpg/alive/ok.jpg"
+  ]);
+});

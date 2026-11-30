@@ -221,6 +221,42 @@ async function savePosterNodeConfig(patch = {}, request = supabaseRequest) {
   return next;
 }
 
+function isEphemeralZaloCdnUrl(url) {
+  try {
+    const host = new URL(String(url || "").trim()).hostname.toLowerCase();
+    return host === "zdn.vn" || host.endsWith(".zdn.vn") || host.endsWith(".zadn.vn");
+  } catch {
+    return false;
+  }
+}
+
+async function filterReachableDraftImages(rawUrls = [], { fetchImpl = fetch } = {}) {
+  const list = Array.isArray(rawUrls) ? rawUrls.map((u) => String(u || "").trim()).filter(Boolean) : [];
+  if (!list.length) return [];
+  const checks = await Promise.all(
+    list.map(async (url) => {
+      if (!isEphemeralZaloCdnUrl(url)) return url;
+      try {
+        let res = await fetchImpl(url, {
+          method: "HEAD",
+          signal: AbortSignal.timeout(2500)
+        });
+        if (res && res.status === 405) {
+          res = await fetchImpl(url, {
+            method: "GET",
+            headers: { Range: "bytes=0-0" },
+            signal: AbortSignal.timeout(2500)
+          });
+        }
+        return res && res.ok ? url : null;
+      } catch {
+        return null;
+      }
+    })
+  );
+  return checks.filter(Boolean);
+}
+
 function createHandler({
   requireCmsImpl = requireCms,
   request = supabaseRequest,
@@ -229,7 +265,8 @@ function createHandler({
   groupRotationStarter = startGroupRotationViaServer50,
   groupPoolFetcher = fetchGroupPoolViaServer50,
   queueOverviewFetcher = fetchQueueOverviewViaServer50,
-  queueController = controlQueueViaServer50
+  queueController = controlQueueViaServer50,
+  imageFetchImpl = fetch
 } = {}) {
   return async function handler(req, res) {
     if (req.url?.includes("/poster-node")) {
@@ -285,7 +322,8 @@ function createHandler({
           regenerate: body.regenerate === true
         });
 
-        const images = (property.property_images || []).map((img) => img.public_url).filter(Boolean);
+        const rawImages = (property.property_images || []).map((img) => img.public_url).filter(Boolean);
+        const images = await filterReachableDraftImages(rawImages, { fetchImpl: imageFetchImpl });
         const includeLink = body.includeLink !== false;
         const linkUrl = includeLink ? "https://www.fourland.vn" : "";
         const variants = buildRuleBasedVariants(property, {
@@ -494,3 +532,4 @@ function createHandler({
 
 module.exports = createHandler();
 module.exports.createHandler = createHandler;
+module.exports.filterReachableDraftImages = filterReachableDraftImages;
