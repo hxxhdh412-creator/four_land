@@ -15,7 +15,7 @@ const { sendError, supabaseRequest } = require("./_supabase");
 const { invalidatePropertiesCache } = require("./properties");
 
 const DEFAULT_POSTER_NODE = {
-  tunnelUrl: process.env.FOURLAND_SOCIAL_TUNNEL_URL || "https://drink-owners-prayer-partnerships.trycloudflare.com",
+  tunnelUrl: process.env.FOURLAND_SOCIAL_TUNNEL_URL || "https://fellowship-sizes-surrey-sum.trycloudflare.com",
   lanUrl: process.env.FOURLAND_SOCIAL_LAN_URL || "http://192.168.1.50:8889",
   localUrl: "http://127.0.0.1:8788",
   port: 8889,
@@ -174,22 +174,53 @@ async function startGroupRotationViaServer50({ payload, posterNode }) {
 let cachedPosterNode = null;
 let cachedPosterNodeAt = 0;
 
+function parsePosterNodeValue(raw) {
+  if (!raw) return null;
+  try {
+    const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+    if (parsed && typeof parsed === "object" && parsed.tunnelUrl) return parsed;
+  } catch (_) {}
+  return null;
+}
+
 async function getPosterNodeConfig(request = supabaseRequest) {
-  if (cachedPosterNode && Date.now() - cachedPosterNodeAt < 60_000) {
+  if (cachedPosterNode && Date.now() - cachedPosterNodeAt < 30_000) {
     return cachedPosterNode;
   }
+
+  // 1. Try app_settings (key/value)
   try {
-    const res = await request("cms_settings?select=setting_value&setting_key=eq.facebook_poster_node&limit=1");
-    const raw = res?.data?.[0]?.setting_value;
-    if (raw) {
-      const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
-      if (parsed && typeof parsed === "object") {
-        cachedPosterNode = { ...DEFAULT_POSTER_NODE, ...parsed };
-        cachedPosterNodeAt = Date.now();
-        return cachedPosterNode;
-      }
+    const appRes = await request("app_settings?select=key,value&key=eq.facebook_poster_node&limit=1");
+    const parsed = parsePosterNodeValue(appRes?.data?.[0]?.value);
+    if (parsed) {
+      cachedPosterNode = { ...DEFAULT_POSTER_NODE, ...parsed };
+      cachedPosterNodeAt = Date.now();
+      return cachedPosterNode;
     }
   } catch (_) {}
+
+  // 2. Try SYSTEM_APP_SETTINGS row in properties.data_json (guaranteed table in production Supabase!)
+  try {
+    const sysRes = await request("properties?select=property_id,data_json&property_id=eq.SYSTEM_APP_SETTINGS&limit=1");
+    const parsed = parsePosterNodeValue(sysRes?.data?.[0]?.data_json?.facebook_poster_node);
+    if (parsed) {
+      cachedPosterNode = { ...DEFAULT_POSTER_NODE, ...parsed };
+      cachedPosterNodeAt = Date.now();
+      return cachedPosterNode;
+    }
+  } catch (_) {}
+
+  // 3. Fallback legacy cms_settings
+  try {
+    const res = await request("cms_settings?select=setting_value&setting_key=eq.facebook_poster_node&limit=1");
+    const parsed = parsePosterNodeValue(res?.data?.[0]?.setting_value);
+    if (parsed) {
+      cachedPosterNode = { ...DEFAULT_POSTER_NODE, ...parsed };
+      cachedPosterNodeAt = Date.now();
+      return cachedPosterNode;
+    }
+  } catch (_) {}
+
   cachedPosterNode = { ...DEFAULT_POSTER_NODE };
   cachedPosterNodeAt = Date.now();
   return cachedPosterNode;
@@ -207,17 +238,66 @@ async function savePosterNodeConfig(patch = {}, request = supabaseRequest) {
   };
   cachedPosterNode = next;
   cachedPosterNodeAt = Date.now();
+
+  let savedPrimary = false;
   try {
-    await request("cms_settings?on_conflict=setting_key", {
+    const appRes = await request("app_settings", {
       method: "POST",
       headers: { Prefer: "resolution=merge-duplicates,return=representation" },
-      body: {
-        setting_key: "facebook_poster_node",
-        setting_value: JSON.stringify(next),
+      prefer: "resolution=merge-duplicates",
+      body: [{
+        key: "facebook_poster_node",
+        value: JSON.stringify(next),
         updated_at: next.updatedAt
-      }
+      }]
     });
+    if (appRes) savedPrimary = true;
   } catch (_) {}
+
+  try {
+    const sysRow = await request("properties?select=property_id,data_json&property_id=eq.SYSTEM_APP_SETTINGS&limit=1").catch(() => null);
+    const existingData = (sysRow?.data?.[0]?.data_json) || {};
+    const nextDataJson = {
+      ...existingData,
+      facebook_poster_node: next,
+      updated_at: next.updatedAt
+    };
+    const sysPayload = {
+      property_id: "SYSTEM_APP_SETTINGS",
+      address: "Cấu hình hệ thống Fourland",
+      status: "archived",
+      content_status: "archived",
+      data_json: nextDataJson,
+      updated_at: next.updatedAt
+    };
+    await request("properties", {
+      method: "POST",
+      prefer: "resolution=merge-duplicates",
+      headers: { Prefer: "resolution=merge-duplicates" },
+      body: sysPayload
+    }).catch(async () => {
+      await request("properties?property_id=eq.SYSTEM_APP_SETTINGS", {
+        method: "PATCH",
+        body: { data_json: nextDataJson, updated_at: next.updatedAt }
+      });
+    });
+    savedPrimary = true;
+  } catch (_) {}
+
+  if (!savedPrimary) {
+    try {
+      await request("cms_settings?on_conflict=setting_key", {
+        method: "POST",
+        headers: { Prefer: "resolution=merge-duplicates,return=representation" },
+        body: {
+          setting_key: "facebook_poster_node",
+          setting_value: JSON.stringify(next),
+          updated_at: next.updatedAt
+        }
+      });
+    } catch (_) {}
+  }
+
   return next;
 }
 
@@ -533,3 +613,5 @@ function createHandler({
 module.exports = createHandler();
 module.exports.createHandler = createHandler;
 module.exports.filterReachableDraftImages = filterReachableDraftImages;
+module.exports.getPosterNodeConfig = getPosterNodeConfig;
+module.exports.savePosterNodeConfig = savePosterNodeConfig;

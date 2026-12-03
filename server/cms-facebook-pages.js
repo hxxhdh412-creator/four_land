@@ -339,16 +339,22 @@ function sanitizePage(page) {
 
 async function fetchServer50Pages({ fetchImpl = fetch } = {}) {
   const candidates = [
-    process.env.FOURLAND_SOCIAL_TUNNEL_URL || "https://drink-owners-prayer-partnerships.trycloudflare.com",
+    process.env.FOURLAND_SOCIAL_TUNNEL_URL || "https://fellowship-sizes-surrey-sum.trycloudflare.com",
     process.env.FOURLAND_SOCIAL_LAN_URL || "http://192.168.1.50:8889"
   ].filter(Boolean);
 
   try {
     const { supabaseRequest } = require("../api/_supabase");
-    const res = await supabaseRequest("cms_settings?select=setting_value&setting_key=eq.facebook_poster_node&limit=1").catch(() => null);
-    const raw = res?.data?.[0]?.setting_value;
-    if (raw) {
-      const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+    const appRes = await supabaseRequest("app_settings?select=key,value&key=eq.facebook_poster_node&limit=1").catch(() => null);
+    const rawApp = appRes?.data?.[0]?.value;
+    if (rawApp) {
+      const parsed = typeof rawApp === "string" ? JSON.parse(rawApp) : rawApp;
+      if (parsed?.tunnelUrl && !candidates.includes(parsed.tunnelUrl)) candidates.unshift(parsed.tunnelUrl);
+    }
+    const sysRes = await supabaseRequest("properties?select=property_id,data_json&property_id=eq.SYSTEM_APP_SETTINGS&limit=1").catch(() => null);
+    const rawSys = sysRes?.data?.[0]?.data_json?.facebook_poster_node;
+    if (rawSys) {
+      const parsed = typeof rawSys === "string" ? JSON.parse(rawSys) : rawSys;
       if (parsed?.tunnelUrl && !candidates.includes(parsed.tunnelUrl)) candidates.unshift(parsed.tunnelUrl);
     }
   } catch (_) {}

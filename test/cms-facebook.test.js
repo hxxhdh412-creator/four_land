@@ -556,3 +556,26 @@ test("Facebook Studio draft filters out expired 404 zdn.vn URLs while keeping va
     "https://photo-stal-10.zdn.vn/gr/jpg/alive/ok.jpg"
   ]);
 });
+
+test("savePosterNodeConfig and getPosterNodeConfig persist tunnelUrl in SYSTEM_APP_SETTINGS when cms_settings is missing", async () => {
+  const { savePosterNodeConfig, getPosterNodeConfig } = require("../api/_cms-facebook");
+  let sysDataJson = {};
+  const mockReq = async (path, opts = {}) => {
+    if (path.startsWith("app_settings")) throw new Error("relation app_settings does not exist");
+    if (path.startsWith("cms_settings")) throw new Error("relation cms_settings does not exist");
+    if (path.startsWith("properties") && (!opts.method || opts.method === "GET")) {
+      return { data: [{ property_id: "SYSTEM_APP_SETTINGS", data_json: sysDataJson }] };
+    }
+    if (path.startsWith("properties") && (opts.method === "POST" || opts.method === "PATCH")) {
+      sysDataJson = opts.body.data_json;
+      return { data: [opts.body] };
+    }
+    return { data: [] };
+  };
+
+  await savePosterNodeConfig({ tunnelUrl: "https://fresh-live-tunnel.trycloudflare.com/" }, mockReq);
+  assert.equal(sysDataJson.facebook_poster_node.tunnelUrl, "https://fresh-live-tunnel.trycloudflare.com");
+
+  const loaded = await getPosterNodeConfig(mockReq);
+  assert.equal(loaded.tunnelUrl, "https://fresh-live-tunnel.trycloudflare.com");
+});
