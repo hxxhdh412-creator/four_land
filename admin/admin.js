@@ -2712,7 +2712,7 @@ function renderCmsGroupActors() {
     return;
   }
 
-  const selectableActors = rawActors.filter(a => (a.groupCount || 0) > 0);
+  const selectableActors = rawActors.filter(a => !a.sessionExpired && (a.groupCount || 0) > 0);
   const actors = rawActors;
   if (selAll) {
     const targetPool = selectableActors.length ? selectableActors : actors;
@@ -2723,21 +2723,25 @@ function renderCmsGroupActors() {
 
   grid.innerHTML = actors.map(a => {
     const gCnt = Number(a.groupCount || 0);
-    const isDisabled = selectableActors.length > 0 && gCnt === 0;
+    const isExpired = Boolean(a.sessionExpired);
+    const isDisabled = isExpired || (selectableActors.length > 0 && gCnt === 0);
     const checked = !isDisabled && fbState.selectedActorKeys.has(a.key);
     const isPage = a.type === 'page';
     const tagTxt = isPage ? 'Page' : 'FB';
     const displayLabel = isPage ? `Page · ${a.name}` : `FB · ${a.name}`;
     const avatar = a.avatarUrl || '/assets/brand/fourland-icon-192.png';
-    const titleHint = isDisabled
-      ? `${tagTxt}: ${a.name} (Chưa tham gia nhóm Facebook nào)`
-      : `${tagTxt}: ${a.name} (${gCnt} nhóm đã tham gia)`;
+    const titleHint = isExpired
+      ? `${tagTxt}: ${a.name} (Phiên đăng nhập đã hết hạn — cần nạp lại cookie)`
+      : (isDisabled
+          ? `${tagTxt}: ${a.name} (Chưa tham gia nhóm Facebook nào)`
+          : `${tagTxt}: ${a.name} (${gCnt} nhóm đã tham gia)`);
+    const badgeCount = isExpired ? 'Hết phiên' : String(gCnt);
     return `
-      <label class="social-actor-card ${isPage ? 'is-page' : 'is-profile'} ${checked ? 'checked' : ''} ${isDisabled ? 'is-disabled' : ''}" data-cms-actor-key="${escapeHtml(a.key)}" title="${escapeHtml(titleHint)}">
+      <label class="social-actor-card ${isPage ? 'is-page' : 'is-profile'} ${checked ? 'checked' : ''} ${isDisabled ? 'is-disabled' : ''}" data-cms-actor-key="${escapeHtml(a.key)}" data-expired="${isExpired ? '1' : '0'}" title="${escapeHtml(titleHint)}">
         <input type="checkbox" name="cmsFbGroupActor" value="${escapeHtml(a.key)}" ${checked ? 'checked' : ''} ${isDisabled ? 'disabled' : ''}>
         <img class="social-actor-avatar" src="${escapeHtml(avatar)}" alt="" referrerpolicy="no-referrer" onerror="this.src='/assets/brand/fourland-icon-192.png'">
         <span class="social-actor-name">${escapeHtml(displayLabel)}</span>
-        <span class="social-actor-count">${gCnt}</span>
+        <span class="social-actor-count">${escapeHtml(badgeCount)}</span>
         <span class="social-actor-check">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg>
         </span>
@@ -2751,7 +2755,10 @@ function renderCmsGroupActors() {
     if (cb.disabled) {
       card.addEventListener('click', (e) => {
         e.preventDefault();
-        showToast('Fanpage này chưa tham gia nhóm Facebook nào');
+        const msg = card.dataset.expired === '1'
+          ? 'Tài khoản này đã hết phiên đăng nhập Facebook — vui lòng nạp lại cookie'
+          : 'Fanpage này chưa tham gia nhóm Facebook nào';
+        showToast(msg);
       });
       return;
     }
@@ -3936,7 +3943,7 @@ document.querySelectorAll('[data-cms-fb-time]').forEach(btn => {
 if (byId('btnCmsFbGroupActorSelectAll')) {
   byId('btnCmsFbGroupActorSelectAll').addEventListener('change', (e) => {
     const actors = fbState.groupActors || [];
-    const withGroups = actors.filter(a => (a.groupCount || 0) > 0);
+    const withGroups = actors.filter(a => !a.sessionExpired && (a.groupCount || 0) > 0);
     const pool = withGroups.length ? withGroups : actors;
     if (!pool.length) return;
     if (e.target.checked) {
@@ -4172,8 +4179,14 @@ function parseCmsChanMeta(it = {}) {
     return { cls: 'ch-threads', tag: 'Threads', name };
   }
   if (cType === 'group' || /^nhóm/i.test(raw)) {
-    const name = raw.replace(/^nhóm(?:\s*fb)?\s*·\s*(?:page:\s*)?/i, '').trim() || 'Facebook';
-    return { cls: 'ch-group', tag: 'Nhóm', name };
+    const isGroupAsPage = it.actorType === 'page' || /^nhóm(?:\s*fb)?\s*·\s*page\s*[:·]/i.test(raw);
+    const cleaned = raw
+      .replace(/^nhóm(?:\s*fb)?\s*·\s*(?:page\s*[:·]\s*|fb\s*·\s*)?/i, '')
+      .trim();
+    const finalName = it.actorName || ((cleaned && !/^nick cá nhân$/i.test(cleaned)) ? cleaned : 'Facebook');
+    return isGroupAsPage
+      ? { cls: 'ch-group-page', tag: 'Nhóm·Page', name: finalName }
+      : { cls: 'ch-group', tag: 'Nhóm', name: finalName };
   }
   if (cType === 'profile' || /^fb(?:\s*cá nhân)?\s*·/i.test(raw)) {
     const name = raw.replace(/^fb(?:\s*cá nhân)?\s*·\s*/i, '').trim();
@@ -4411,6 +4424,11 @@ document.querySelectorAll('[data-fb-q-filter]').forEach(tab => {
 });
 if (byId('fbQueueTableBody')) {
   byId('fbQueueTableBody').addEventListener('click', (e) => {
+    const chanPill = e.target.closest('.social-q-chan-pill');
+    if (chanPill && chanPill.title) {
+      showToast(`Kênh xuất bản · ${chanPill.title}`);
+      return;
+    }
     const toggleBtn = e.target.closest('[data-q-toggle-links]');
     if (toggleBtn) {
       const id = String(toggleBtn.dataset.qToggleLinks || '');

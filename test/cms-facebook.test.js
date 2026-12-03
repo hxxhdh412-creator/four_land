@@ -641,3 +641,51 @@ test("fetchGroupPoolViaServer50 enriches Fanpage actors from pageGroupsCache and
   assert.equal(res.counts.sale, 1);
   assert.equal(res.counts.rent, 1);
 });
+
+test("fetchQueueOverviewViaServer50 resolves real Fanpage and profile names instead of generic Nick cá nhân", async () => {
+  const { fetchQueueOverviewViaServer50 } = require("../api/_cms-facebook");
+  const mockFetch = async (url) => {
+    const u = String(url);
+    if (u.endsWith("/api/fourland/queue-overview")) {
+      return {
+        ok: true,
+        json: async () => ({
+          items: [
+            { id: "rot_page_1", itemType: "rotation", channelType: "group", channelLabel: "Nhóm FB · Nick cá nhân" },
+            { id: "rot_prof_1", itemType: "rotation", channelType: "group", channelLabel: "Nhóm FB · Nick cá nhân" }
+          ]
+        })
+      };
+    }
+    if (u.endsWith("/api/mk/rotations")) {
+      return {
+        ok: true,
+        json: async () => [
+          { id: "rot_page_1", accountId: "acc_5f43157de5020f44", actAs: "100083339924743", name: "BĐS Fourland [Ngọc Nhà Tốt]" },
+          { id: "rot_prof_1", accountId: "acc_5f43157de5020f44", actAs: "", name: "BĐS Fourland" }
+        ]
+      };
+    }
+    if (u.endsWith("/api/accounts")) {
+      return {
+        ok: true,
+        json: async () => [
+          { id: "acc_5f43157de5020f44", platform: "facebook", label: "Nguyễn Ngọc", profileName: "Nguyễn Ngọc" }
+        ]
+      };
+    }
+    return { ok: true, json: async () => [] };
+  };
+
+  const ov = await fetchQueueOverviewViaServer50({
+    posterNode: { tunnelUrl: "https://mock-s50.trycloudflare.com", lanUrl: "" },
+    fetchImpl: mockFetch
+  });
+
+  assert.equal(ov.items[0].actorType, "page");
+  assert.equal(ov.items[0].actorName, "Ngọc Nhà Tốt");
+  assert.equal(ov.items[0].channelLabel, "Nhóm · Page: Ngọc Nhà Tốt");
+  assert.equal(ov.items[1].actorType, "profile");
+  assert.equal(ov.items[1].actorName, "Nguyễn Ngọc");
+  assert.equal(ov.items[1].channelLabel, "Nhóm FB · Nguyễn Ngọc");
+});

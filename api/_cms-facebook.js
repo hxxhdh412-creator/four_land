@@ -82,18 +82,106 @@ async function publishViaServer50Poster({ content, imageUrls = [], pageId, pageN
   throw lastErr || new Error("Không kết nối được Nhánh Fourland trên Máy 50 (8889)");
 }
 
-async function fetchQueueOverviewViaServer50({ posterNode }) {
+function normalizeLegacyAccountName(raw = "") {
+  const cleaned = String(raw || "")
+    .replace(/\bFourland BDS 2\b/gi, "Nguyễn Bích Ngọc")
+    .replace(/\bFourland BDS\b/gi, "Nguyễn Ngọc")
+    .trim();
+  return cleaned;
+}
+
+async function fetchQueueOverviewViaServer50({ posterNode, fetchImpl = fetch }) {
   const node = posterNode || DEFAULT_POSTER_NODE;
   const endpoints = [node.tunnelUrl, node.lanUrl].filter(Boolean).map((u) => String(u).replace(/\/+$/, ""));
+  const knownPages = await getFacebookPages({ fetchImpl }).catch(() => []);
+  const pageNameByS50Id = new Map();
+  for (const pg of Array.isArray(knownPages) ? knownPages : []) {
+    const pid = String(pg?.pageId || "").trim();
+    const s50 = String(pg?.server50PageId || pid).trim();
+    const name = String(pg?.name || "").trim();
+    if (!name || pid.startsWith("profile:") || pid.startsWith("threads:")) continue;
+    if (s50) pageNameByS50Id.set(s50, name);
+    if (pid) pageNameByS50Id.set(pid, name);
+  }
+
   let lastErr = null;
   for (const baseUrl of endpoints) {
     try {
-      const res = await fetch(`${baseUrl}/api/fourland/queue-overview`, {
-        method: "GET",
-        signal: AbortSignal.timeout(12000)
-      });
+      const [res, rotsRes, accsRes] = await Promise.all([
+        fetchImpl(`${baseUrl}/api/fourland/queue-overview`, {
+          method: "GET",
+          signal: AbortSignal.timeout(12000)
+        }),
+        fetchImpl(`${baseUrl}/api/mk/rotations`, {
+          method: "GET",
+          signal: AbortSignal.timeout(8000)
+        }).catch(() => null),
+        fetchImpl(`${baseUrl}/api/accounts`, {
+          method: "GET",
+          signal: AbortSignal.timeout(8000)
+        }).catch(() => null)
+      ]);
       const data = await res.json().catch(() => ({}));
       if (!res.ok || data.error) throw new Error(data.error || `Máy 50 (8889) trả về HTTP ${res.status}`);
+
+      const rots = rotsRes && rotsRes.ok ? (await rotsRes.json().catch(() => [])) : [];
+      const accs = accsRes && accsRes.ok ? (await accsRes.json().catch(() => [])) : [];
+      const rotById = new Map((Array.isArray(rots) ? rots : []).map((r) => [String(r.id), r]));
+      const accById = new Map((Array.isArray(accs) ? accs : []).map((a) => [String(a.id), a]));
+
+      for (const acc of Array.isArray(accs) ? accs : []) {
+        for (const pg of acc?.pages || []) {
+          if (pg?.id && pg?.name && !pageNameByS50Id.has(String(pg.id))) {
+            pageNameByS50Id.set(String(pg.id), String(pg.name).trim());
+          }
+        }
+      }
+
+      if (Array.isArray(data.items)) {
+        data.items = data.items.map((it) => {
+          if (!it || it.itemType !== "rotation") {
+            if (it?.channelLabel) {
+              return { ...it, channelLabel: normalizeLegacyAccountName(it.channelLabel) };
+            }
+            return it;
+          }
+          const rot = rotById.get(String(it.id));
+          const actAs = String(rot?.actAs || "").trim();
+          const bracketMatch = String(rot?.name || "").match(/\[([^\]]+)\]\s*$/);
+          const bracketName = bracketMatch ? bracketMatch[1].trim() : "";
+
+          if (actAs) {
+            const pageName = pageNameByS50Id.get(actAs) || bracketName || `Page ${actAs}`;
+            return {
+              ...it,
+              actorType: "page",
+              actorName: pageName,
+              channelLabel: `Nhóm · Page: ${pageName}`
+            };
+          }
+
+          const accId = String(rot?.accountId || "").trim();
+          const acc = accById.get(accId);
+          let profName = normalizeLegacyAccountName(acc?.profileName || acc?.label || "");
+          if (!profName || /^nick cá nhân$/i.test(profName)) {
+            if (accId === "acc_7d96c28078d8a956" || accId === "acc_5f43157de5020f44") profName = "Nguyễn Ngọc";
+            else if (accId === "acc_4285d32cedffb51f") profName = "Nguyễn Bích Ngọc";
+            else if (accId === "acc_b9004ab45df614b1") profName = "Trâm Nhà Tốt SG";
+            else if (bracketName) profName = bracketName;
+          }
+          if (!profName) {
+            const rawClean = normalizeLegacyAccountName(String(it.channelLabel || "").replace(/^nhóm(?:\s*fb)?\s*·\s*/i, ""));
+            profName = rawClean && !/^nick cá nhân$/i.test(rawClean) ? rawClean : "Facebook";
+          }
+          return {
+            ...it,
+            actorType: "profile",
+            actorName: profName,
+            channelLabel: `Nhóm FB · ${profName}`
+          };
+        });
+      }
+
       return data;
     } catch (err) {
       lastErr = err;
@@ -226,11 +314,19 @@ async function fetchGroupPoolViaServer50({ payload, posterNode, fetchImpl = fetc
       if (!poolRes.ok || data.error) throw new Error(data.error || `Máy 50 (8889) trả về HTTP ${poolRes.status}`);
 
       const fbAccounts = accRes && accRes.ok ? (await accRes.json().catch(() => [])) : [];
+      const allFbAccById = new Map((Array.isArray(fbAccounts) ? fbAccounts : []).filter((a) => a?.id).map((a) => [String(a.id), a]));
       const activeAccounts = (Array.isArray(fbAccounts) ? fbAccounts : []).filter((a) => a?.id && a.status !== "bad");
       const accById = new Map(activeAccounts.map((a) => [String(a.id), a]));
 
       const rawActors = Array.isArray(data.actors) ? data.actors : [];
-      const nativeValidKeySet = new Set(rawActors.filter((a) => (a.groupCount || 0) > 0).map((a) => String(a.key)));
+      const nativeValidKeySet = new Set(
+        rawActors
+          .filter((a) => {
+            const [aid] = String(a?.key || "").split("::");
+            return (a?.groupCount || 0) > 0 && allFbAccById.get(aid)?.status !== "bad";
+          })
+          .map((a) => String(a.key))
+      );
 
       // Check cached page groups across active FB accounts for all known Fanpages
       const discoveredPageGroups = new Map(); // actorKey -> { accId, s50Id, name, avatarUrl, groups }
@@ -264,23 +360,28 @@ async function fetchGroupPoolViaServer50({ payload, posterNode, fetchImpl = fetc
       for (const a of rawActors) {
         if (!a || !a.key) continue;
         const [accId, actAs = ""] = String(a.key).split("::");
+        const fullAcc = allFbAccById.get(accId);
+        const isExpired = fullAcc?.status === "bad";
         if (a.type === "profile" || !actAs) {
-          const accObj = accById.get(accId);
+          const accObj = accById.get(accId) || fullAcc;
           profileActors.push({
             ...a,
             type: "profile",
-            avatarUrl: a.avatarUrl || accObj?.picture || "/assets/brand/fourland-icon-192.png"
+            name: normalizeLegacyAccountName(a.name || accObj?.profileName || accObj?.label || "Facebook"),
+            avatarUrl: a.avatarUrl || accObj?.picture || "/assets/brand/fourland-icon-192.png",
+            sessionExpired: isExpired
           });
         } else {
           const meta = pageMetaByS50Id.get(actAs);
           const disc = discoveredPageGroups.get(a.key);
-          const gCount = Math.max(Number(a.groupCount || 0), disc?.groups?.length || 0);
+          const gCount = isExpired ? 0 : Math.max(Number(a.groupCount || 0), disc?.groups?.length || 0);
           pageActorsByS50.set(actAs, {
             ...a,
             type: "page",
             name: meta?.name || a.name,
             avatarUrl: meta?.avatarUrl || a.avatarUrl || `https://graph.facebook.com/${actAs}/picture?type=large`,
-            groupCount: gCount
+            groupCount: gCount,
+            sessionExpired: isExpired
           });
         }
       }
@@ -307,14 +408,14 @@ async function fetchGroupPoolViaServer50({ payload, posterNode, fetchImpl = fetc
       const mergedActors = [...profileActors, ...sortedPageActors];
       const actorByKey = new Map(mergedActors.map((a) => [String(a.key), a]));
 
-      // Determine effective selected actor keys
+      // Determine effective selected actor keys (excluding expired sessions)
       let selectedKeys = reqKeys.filter((k) => {
         const actor = actorByKey.get(k);
-        return actor && Number(actor.groupCount || 0) > 0;
+        return actor && !actor.sessionExpired && Number(actor.groupCount || 0) > 0;
       });
       if (selectedKeys.length === 0 && mergedActors.length > 0) {
-        const defaultProfiles = profileActors.filter((a) => Number(a.groupCount || 0) > 0).map((a) => String(a.key));
-        const anyWithGroups = mergedActors.filter((a) => Number(a.groupCount || 0) > 0).map((a) => String(a.key));
+        const defaultProfiles = profileActors.filter((a) => !a.sessionExpired && Number(a.groupCount || 0) > 0).map((a) => String(a.key));
+        const anyWithGroups = mergedActors.filter((a) => !a.sessionExpired && Number(a.groupCount || 0) > 0).map((a) => String(a.key));
         selectedKeys = defaultProfiles.length > 0 ? defaultProfiles : (anyWithGroups.length > 0 ? [anyWithGroups[0]] : [String(mergedActors[0].key)]);
       }
 
@@ -881,3 +982,4 @@ module.exports.filterReachableDraftImages = filterReachableDraftImages;
 module.exports.getPosterNodeConfig = getPosterNodeConfig;
 module.exports.savePosterNodeConfig = savePosterNodeConfig;
 module.exports.fetchGroupPoolViaServer50 = fetchGroupPoolViaServer50;
+module.exports.fetchQueueOverviewViaServer50 = fetchQueueOverviewViaServer50;
