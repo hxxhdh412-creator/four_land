@@ -689,3 +689,102 @@ test("fetchQueueOverviewViaServer50 resolves real Fanpage and profile names inst
   assert.equal(ov.items[1].actorName, "Nguyễn Ngọc");
   assert.equal(ov.items[1].channelLabel, "Nhóm FB · Nguyễn Ngọc");
 });
+
+test("startGroupRotationViaServer50 strips expired bad accounts and throws when all selected channels are expired", async () => {
+  const { startGroupRotationViaServer50 } = require("../api/_cms-facebook");
+  let sentBody = null;
+  const mockFetch = async (url, opts = {}) => {
+    const u = String(url);
+    if (u.includes("/api/accounts?platform=facebook")) {
+      return {
+        ok: true,
+        json: async () => [
+          { id: "acc_dead", status: "bad" },
+          { id: "acc_live", status: "ok" }
+        ]
+      };
+    }
+    if (u.endsWith("/api/fourland/start-group-rotation")) {
+      sentBody = JSON.parse(opts.body);
+      return { ok: true, json: async () => ({ ok: true, id: "rot_ok_1" }) };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+
+  const res = await startGroupRotationViaServer50({
+    payload: {
+      actorKeys: ["acc_dead::", "acc_live::"],
+      accountId: "acc_dead",
+      groups: [{ id: "g1", name: "Nhóm 1" }],
+      variants: ["Nội dung"]
+    },
+    posterNode: { tunnelUrl: "https://mock-s50.trycloudflare.com", lanUrl: "" },
+    fetchImpl: mockFetch
+  });
+  assert.equal(res.id, "rot_ok_1");
+  assert.deepEqual(sentBody.actorKeys, ["acc_live::"]);
+  assert.equal(sentBody.accountId, "acc_live");
+
+  await assert.rejects(
+    () =>
+      startGroupRotationViaServer50({
+        payload: { actorKeys: ["acc_dead::"], accountId: "acc_dead", groups: [{ id: "g1", name: "Nhóm 1" }], variants: ["Nội dung"] },
+        posterNode: { tunnelUrl: "https://mock-s50.trycloudflare.com", lanUrl: "" },
+        fetchImpl: mockFetch
+      }),
+    /hết phiên đăng nhập/i
+  );
+});
+
+test("publish preserves raw_text/notes and keeps near-now scheduledAt as future schedule", async () => {
+  let patchBody = null;
+  let capturedScheduledAt = null;
+  const handler = createHandler({
+    requireCmsImpl: async () => ({ id: "usr-1", role: "super_admin" }),
+    request: async (path, opts = {}) => {
+      if (path.includes("property_id=eq.BDS-KEEP-RAW") && opts.method === "PATCH") {
+        patchBody = opts.body;
+        return { data: [] };
+      }
+      if (path.includes("property_id=eq.BDS-KEEP-RAW")) {
+        return { data: [{ property_id: "BDS-KEEP-RAW", data_json: { source_note: "keep_me" } }] };
+      }
+      return { data: [] };
+    },
+    posterPublisher: async ({ scheduledAt }) => {
+      capturedScheduledAt = scheduledAt;
+      return { ok: true, scheduled: Boolean(scheduledAt), scheduledAt, postId: "p1", postUrl: "https://www.facebook.com/profile.php?id=104363431784609" };
+    }
+  });
+
+  let out = null;
+  const res = { status() { return this; }, json(b) { out = b; return this; } };
+  const slightPastIso = new Date(Date.now() - 5000).toISOString();
+  await handler({
+    method: "POST",
+    body: { action: "publish", propertyId: "BDS-KEEP-RAW", content: "Bài quảng cáo FB", pageId: "104363431784609", scheduledAt: slightPastIso },
+    headers: {}
+  }, res);
+
+  assert.equal(out.ok, true);
+  assert.equal(Object.hasOwn(patchBody, "raw_text"), false);
+  assert.equal(Object.hasOwn(patchBody, "notes"), false);
+  assert.equal(patchBody.data_json.source_note, "keep_me");
+  assert.equal(patchBody.data_json.last_facebook_post.content, "Bài quảng cáo FB");
+  assert.ok(capturedScheduledAt && Date.parse(capturedScheduledAt) > Date.now(), "Near-now scheduledAt must stay scheduled in the future");
+});
+
+test("buildSafePropertyDedupeKey never merges street-only addresses or rent vs sale listings", () => {
+  const { buildSafePropertyDedupeKey } = require("../api/properties");
+  const kStreet1 = buildSafePropertyDedupeKey({ property_id: "BDS-1", address: "Mặt tiền Lê Văn Sỹ", district: "Phú Nhuận", price_text: "35 triệu/tháng" });
+  const kStreet2 = buildSafePropertyDedupeKey({ property_id: "BDS-2", address: "Mặt tiền Lê Văn Sỹ", district: "Phú Nhuận", price_text: "40 triệu/tháng" });
+  assert.notEqual(kStreet1, kStreet2);
+
+  const kRent = buildSafePropertyDedupeKey({ property_id: "BDS-3", address: "123 Lê Văn Sỹ", district: "Phú Nhuận", price_text: "35 triệu/tháng" });
+  const kSale = buildSafePropertyDedupeKey({ property_id: "BDS-4", address: "123 Lê Văn Sỹ", district: "Phú Nhuận", price_text: "25 tỷ" });
+  assert.notEqual(kRent, kSale);
+
+  const kDup1 = buildSafePropertyDedupeKey({ property_id: "BDS-5", address: "123/4 Lê Văn Sỹ", district: "Phú Nhuận", price_text: "35 triệu/tháng" });
+  const kDup2 = buildSafePropertyDedupeKey({ property_id: "BDS-6", address: "123/4 Lê Văn Sỹ", district: "Phú Nhuận", price_text: "35 triệu/tháng" });
+  assert.equal(kDup1, kDup2);
+});

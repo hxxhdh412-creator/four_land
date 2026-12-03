@@ -3,7 +3,32 @@ const { parseNaturalQuery, matchAndScoreProperty } = require("./_smartSearch");
 const { sendError, supabaseRequest, text } = require("./_supabase");
 const { toCardRow } = require("./_cardRow");
 
-// High-speed In-Memory Cache
+function hasConcreteHouseNumber(address = "") {
+  const trimmed = String(address || "").trim();
+  if (!trimmed) return false;
+  if (/^(?:đường\s+)?(?:3[\/-]2|3\s+tháng\s+2)\b/iu.test(trimmed)) return false;
+  return /^(?:(?:số|căn|nhà|hẻm|hxh|hbt)\s+)?\d+[a-z]?(?:[\/-]\d+[a-z]?)*\s+[\p{L}]/iu.test(trimmed);
+}
+
+function buildSafePropertyDedupeKey(row = {}) {
+  const rawAddr = String(row.address || "").trim();
+  if (!hasConcreteHouseNumber(rawAddr)) {
+    return `id:${row.property_id || Math.random()}`;
+  }
+  const addrNorm = rawAddr
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]/g, "");
+  const distNorm = String(row.district || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]/g, "");
+  const priceTxt = String(row.price_text || "").toLowerCase();
+  const isSale = /(?:^|[^\p{L}])t[ỷy](?![\p{L}])/iu.test(priceTxt) || (Number(row.price_number) >= 1_000_000_000 && !/tháng|\/th(?![\p{L}])/iu.test(priceTxt));
+  return `addr:${addrNorm}|dist:${distNorm}|kind:${isSale ? "sale" : "rent"}`;
+}
 let memoryCachedActiveRows = null;
 let memoryCachedActiveTime = 0;
 let memoryCachedArchivedRows = null;
@@ -42,25 +67,15 @@ async function getPropertiesData(archivedOnly = false, bypassCache = false) {
     if (!archivedOnly) {
       const seenAddr = new Set();
       const uniqueRows = [];
-      const duplicateIds = [];
       for (const row of rawRows) {
-        const addrKey = row.address
-          ? String(row.address).toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]/g, "")
-          : row.property_id;
+        const addrKey = buildSafePropertyDedupeKey(row);
         if (seenAddr.has(addrKey)) {
-          if (row.property_id) duplicateIds.push(row.property_id);
           continue;
         }
         seenAddr.add(addrKey);
         uniqueRows.push(row);
       }
       rows = uniqueRows;
-      if (duplicateIds.length > 0) {
-        supabaseRequest(
-          `properties?property_id=in.(${duplicateIds.slice(0, 50).map(encodeURIComponent).join(",")})`,
-          { method: "PATCH", body: { status: "archived", updated_at: new Date().toISOString() } }
-        ).catch(() => null);
-      }
     }
     if (archivedOnly) {
       memoryCachedArchivedRows = rows;
@@ -168,13 +183,11 @@ module.exports = async function handler(req, res) {
         return new Date(b.row.received_at || 0) - new Date(a.row.received_at || 0);
       });
 
-    // Lọc trùng địa chỉ: Chỉ giữ lại đúng 1 bản ghi tốt nhất / mới nhất cho mỗi căn nhà
+    // Lọc trùng địa chỉ an toàn: chỉ gộp khi có số nhà cụ thể + cùng quận + cùng hình thức Thuê/Bán
     const seenAddresses = new Set();
     const uniqueScoredRows = [];
     for (const item of scoredRows) {
-      const addrKey = item.row.address
-        ? String(item.row.address).toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]/g, "")
-        : item.row.property_id;
+      const addrKey = buildSafePropertyDedupeKey(item.row);
       if (seenAddresses.has(addrKey)) continue;
       seenAddresses.add(addrKey);
       uniqueScoredRows.push(item);
@@ -196,5 +209,6 @@ module.exports = async function handler(req, res) {
 };
 
 module.exports.invalidatePropertiesCache = invalidatePropertiesCache;
+module.exports.buildSafePropertyDedupeKey = buildSafePropertyDedupeKey;
 
 

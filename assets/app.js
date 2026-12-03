@@ -2161,7 +2161,7 @@ if (initUrlId && /^BDS-/i.test(initUrlId)) {
 // ==========================================================================
 // PUBLIC PORTAL FACEBOOK STUDIO & COMPOSIO CLIENT
 // ==========================================================================
-const DEFAULT_SERVER50_TUNNEL_URL = 'https://fellowship-sizes-surrey-sum.trycloudflare.com';
+const DEFAULT_SERVER50_TUNNEL_URL = 'https://comparing-assisted-gathered-genre.trycloudflare.com';
 const DEFAULT_SERVER50_LAN_URL = 'http://192.168.1.50:8889';
 const DEFAULT_LOCAL_ENGINE_URL = 'http://127.0.0.1:8788';
 
@@ -2732,31 +2732,82 @@ function renderRevidGroupsList() {
   updatePortalPublishButtonState();
 }
 
+if (typeof window !== 'undefined' && typeof globalThis.Temporal === 'undefined') {
+  import('https://esm.sh/temporal-polyfill').then(mod => {
+    if (mod?.Temporal && typeof globalThis.Temporal === 'undefined') {
+      globalThis.Temporal = mod.Temporal;
+    }
+  }).catch(() => {});
+}
+
 function resolveScheduleTimeInput(rawVal) {
   const val = String(rawVal || '').trim();
   if (!val) return { iso: '', label: 'Chạy ngay' };
   const timeMatch = val.match(/^(\d{1,2}):(\d{2})$/);
   if (timeMatch) {
-    const now = new Date();
-    const target = new Date(now.getFullYear(), now.getMonth(), now.getDate(), Number(timeMatch[1]), Number(timeMatch[2]), 0, 0);
+    const hh = String(Number(timeMatch[1])).padStart(2, '0');
+    const mi = timeMatch[2];
+    const tz = 'Asia/Ho_Chi_Minh';
+    const nowMs = Date.now();
+    let targetMs;
     let dayLabel = 'Hôm nay';
-    if (target.getTime() <= now.getTime() - 60000) {
-      target.setDate(target.getDate() + 1);
-      dayLabel = 'Ngày mai';
+    let dd = '';
+    let mm = '';
+
+    if (typeof globalThis.Temporal !== 'undefined' && globalThis.Temporal?.ZonedDateTime) {
+      let zdt = globalThis.Temporal.Now.zonedDateTimeISO(tz).with({
+        hour: Number(hh),
+        minute: Number(mi),
+        second: 0,
+        millisecond: 0,
+        microsecond: 0,
+        nanosecond: 0
+      }, { disambiguation: 'compatible' });
+      targetMs = zdt.epochMilliseconds;
+      if (targetMs <= nowMs - 120000) {
+        zdt = zdt.add({ days: 1 });
+        targetMs = zdt.epochMilliseconds;
+        dayLabel = 'Ngày mai';
+      } else if (targetMs < nowMs + 30000) {
+        targetMs = nowMs + 60000;
+      }
+      dd = String(zdt.day).padStart(2, '0');
+      mm = String(zdt.month).padStart(2, '0');
+    } else {
+      const parts = Object.fromEntries(
+        new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' })
+          .formatToParts(new Date(nowMs))
+          .map(p => [p.type, p.value])
+      );
+      targetMs = Date.parse(`${parts.year}-${parts.month}-${parts.day}T${hh}:${mi}:00+07:00`);
+      if (targetMs <= nowMs - 120000) {
+        targetMs += 86400000;
+        dayLabel = 'Ngày mai';
+      } else if (targetMs < nowMs + 30000) {
+        targetMs = nowMs + 60000;
+      }
+      const vnParts = Object.fromEntries(
+        new Intl.DateTimeFormat('en-CA', { timeZone: tz, month: '2-digit', day: '2-digit' })
+          .formatToParts(new Date(targetMs))
+          .map(p => [p.type, p.value])
+      );
+      dd = vnParts.day;
+      mm = vnParts.month;
     }
-    const dd = String(target.getDate()).padStart(2, '0');
-    const mm = String(target.getMonth() + 1).padStart(2, '0');
+
+    const dispClock = new Date(targetMs).toLocaleString('vi-VN', { timeZone: tz, hour: '2-digit', minute: '2-digit' });
     return {
-      iso: target.toISOString(),
-      label: `⏰ ${timeMatch[1].padStart(2, '0')}:${timeMatch[2]} · ${dayLabel} (${dd}/${mm})`
+      iso: new Date(targetMs).toISOString(),
+      label: `⏰ ${dispClock} · ${dayLabel} (${dd}/${mm})`
     };
   }
   const parsed = Date.parse(val);
   if (!Number.isNaN(parsed)) {
-    const d = new Date(parsed);
+    const safeMs = Math.max(parsed, Date.now() + 30000);
+    const d = new Date(safeMs);
     return {
       iso: d.toISOString(),
-      label: `⏰ ${d.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })} · ${d.toLocaleDateString('vi-VN')}`
+      label: `⏰ ${d.toLocaleTimeString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh', hour: '2-digit', minute: '2-digit' })} · ${d.toLocaleDateString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' })}`
     };
   }
   return { iso: '', label: 'Chạy ngay' };
@@ -3397,6 +3448,25 @@ async function handlePublishGroupRotation() {
       let finalRot = null;
       while (Date.now() < deadline) {
         await new Promise(r => setTimeout(r, 2000));
+        const qCheck = await api('/api/admin/v1/facebook/publish', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer fourland-preview-cms' },
+          body: JSON.stringify({ action: 'queue-list' })
+        }).catch(() => null);
+        const qItem = (qCheck?.data?.items || []).find(x => x.id === saved.id);
+        if (qItem && ['done', 'failed', 'partial'].includes(qItem.status)) {
+          finalRot = {
+            id: qItem.id,
+            status: qItem.status,
+            results: Object.fromEntries(
+              Array.from({ length: groups.length }, (_, idx) => [
+                `g_${idx}`,
+                { status: idx < (qItem.progress?.ok || 0) + (qItem.progress?.pending || 0) ? 'ok' : (qItem.status === 'failed' ? 'failed' : 'skipped'), error: qItem.error }
+              ])
+            )
+          };
+          break;
+        }
         const rots = await revidEngineApi('GET', '/api/mk/rotations').catch(() => []);
         const cur = (Array.isArray(rots) ? rots : []).find(x => x.id === saved.id);
         if (cur && (!cur.running || cur.status === 'done')) {

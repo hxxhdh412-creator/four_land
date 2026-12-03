@@ -15,7 +15,7 @@ const { sendError, supabaseRequest } = require("./_supabase");
 const { invalidatePropertiesCache } = require("./properties");
 
 const DEFAULT_POSTER_NODE = {
-  tunnelUrl: process.env.FOURLAND_SOCIAL_TUNNEL_URL || "https://fellowship-sizes-surrey-sum.trycloudflare.com",
+  tunnelUrl: process.env.FOURLAND_SOCIAL_TUNNEL_URL || "https://comparing-assisted-gathered-genre.trycloudflare.com",
   lanUrl: process.env.FOURLAND_SOCIAL_LAN_URL || "http://192.168.1.50:8889",
   localUrl: "http://127.0.0.1:8788",
   port: 8889,
@@ -512,17 +512,49 @@ async function fetchGroupPoolViaServer50({ payload, posterNode, fetchImpl = fetc
   throw lastErr || new Error("Không tải được kho nhóm đa kênh từ Máy 50 (8889)");
 }
 
-async function startGroupRotationViaServer50({ payload, posterNode }) {
+async function startGroupRotationViaServer50({ payload, posterNode, fetchImpl = fetch }) {
   const node = posterNode || DEFAULT_POSTER_NODE;
   const endpoints = [node.tunnelUrl, node.lanUrl].filter(Boolean).map((u) => String(u).replace(/\/+$/, ""));
   let lastErr = null;
 
   for (const baseUrl of endpoints) {
     try {
-      const res = await fetch(`${baseUrl}/api/fourland/start-group-rotation`, {
+      let effectivePayload = { ...(payload || {}) };
+      const accRes = await fetchImpl(`${baseUrl}/api/accounts?platform=facebook`, {
+        method: "GET",
+        signal: AbortSignal.timeout(6000)
+      }).catch(() => null);
+      if (accRes && accRes.ok) {
+        const fbAccounts = await accRes.json().catch(() => []);
+        if (Array.isArray(fbAccounts) && fbAccounts.length > 0) {
+          const badAccIds = new Set(fbAccounts.filter((a) => a?.status === "bad").map((a) => String(a.id)));
+          const reqActorKeys = Array.isArray(effectivePayload.actorKeys)
+            ? effectivePayload.actorKeys.map((k) => String(k || "").trim()).filter(Boolean)
+            : [];
+          if (reqActorKeys.length > 0) {
+            const healthyKeys = reqActorKeys.filter((k) => !badAccIds.has(k.split("::")[0]));
+            if (healthyKeys.length === 0) {
+              throw new Error("Tài khoản Facebook đã chọn hiện hết phiên đăng nhập — vui lòng nạp lại cookie hoặc chọn kênh khác đang hoạt động");
+            }
+            if (healthyKeys.length !== reqActorKeys.length) {
+              const [firstAccId, firstActAs = ""] = healthyKeys[0].split("::");
+              effectivePayload = {
+                ...effectivePayload,
+                actorKeys: healthyKeys,
+                accountId: firstAccId,
+                actAs: firstActAs
+              };
+            }
+          } else if (effectivePayload.accountId && badAccIds.has(String(effectivePayload.accountId))) {
+            throw new Error("Tài khoản Facebook này đã hết phiên đăng nhập — vui lòng nạp lại cookie hoặc chọn kênh khác");
+          }
+        }
+      }
+
+      const res = await fetchImpl(`${baseUrl}/api/fourland/start-group-rotation`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(effectivePayload),
         signal: AbortSignal.timeout(25000)
       });
       const data = await res.json().catch(() => ({}));
@@ -532,6 +564,9 @@ async function startGroupRotationViaServer50({ payload, posterNode }) {
       return data;
     } catch (err) {
       lastErr = err;
+      if (/hết phiên đăng nhập/i.test(err?.message || "")) {
+        throw err;
+      }
     }
   }
   throw lastErr || new Error("Không kết nối được Nhánh Fourland trên Máy 50 (8889)");
@@ -882,17 +917,38 @@ function createHandler({
         const allTargetsAreThreads = targetPages.length > 0 && targetPages.every(isThreadsPage);
 
         if (propertyId && !allTargetsAreThreads) {
-          await request(`properties?property_id=eq.${encodeURIComponent(propertyId)}`, {
-            method: "PATCH",
-            body: { raw_text: content, notes: null, updated_at: new Date().toISOString() }
-          })
+          const nowIso = new Date().toISOString();
+          await request(`properties?select=data_json&property_id=eq.${encodeURIComponent(propertyId)}&limit=1`)
+            .then((curRes) => {
+              const curJson = (curRes?.data?.[0]?.data_json && typeof curRes.data[0].data_json === "object")
+                ? curRes.data[0].data_json
+                : {};
+              return request(`properties?property_id=eq.${encodeURIComponent(propertyId)}`, {
+                method: "PATCH",
+                body: {
+                  data_json: {
+                    ...curJson,
+                    last_facebook_post: {
+                      content,
+                      page_ids: rawPageIds,
+                      updated_at: nowIso
+                    }
+                  },
+                  updated_at: nowIso
+                }
+              });
+            })
             .then(() => invalidatePropertiesCache())
-            .catch((err) => console.warn("Update property content notice:", err.message));
+            .catch((err) => console.warn("Update property facebook metadata notice:", err.message));
         }
 
         const posterNode = await getPosterNodeConfig(request);
         const requestedSchedule = String(body.scheduledAt || "").trim();
-        const isFutureSchedule = Boolean(requestedSchedule && !Number.isNaN(Date.parse(requestedSchedule)) && Date.parse(requestedSchedule) > Date.now() + 15000);
+        const parsedScheduleMs = requestedSchedule ? Date.parse(requestedSchedule) : NaN;
+        const isFutureSchedule = Boolean(requestedSchedule && Number.isFinite(parsedScheduleMs));
+        const effectiveScheduledAt = isFutureSchedule
+          ? new Date(Math.max(parsedScheduleMs, Date.now() + 30000)).toISOString()
+          : "";
         // Đăng ngay thủ công: chờ đủ thời gian tải ảnh + lấy đúng permalink bài viết (45s cho 1 kênh, 15s cho multi-page; quá thời gian đó Máy 50 vẫn tiếp tục chạy ngầm 24/7!)
         const perPageWaitMs = isFutureSchedule ? 8000 : (targetPages.length > 1 ? 15000 : 45000);
         const isDirectSocialUrl = (u) =>
@@ -911,7 +967,7 @@ function createHandler({
               imageUrls: photoUrls,
               pageId: targetPageId,
               pageName: targetPageName,
-              scheduledAt: isFutureSchedule ? requestedSchedule : "",
+              scheduledAt: effectiveScheduledAt,
               posterNode,
               waitMs: perPageWaitMs
             });
@@ -983,3 +1039,4 @@ module.exports.getPosterNodeConfig = getPosterNodeConfig;
 module.exports.savePosterNodeConfig = savePosterNodeConfig;
 module.exports.fetchGroupPoolViaServer50 = fetchGroupPoolViaServer50;
 module.exports.fetchQueueOverviewViaServer50 = fetchQueueOverviewViaServer50;
+module.exports.startGroupRotationViaServer50 = startGroupRotationViaServer50;
