@@ -33,9 +33,9 @@ const INITIAL_PAGES = [
     updatedAt: "2026-11-25T00:00:00.000Z"
   },
   {
-    id: "profile:acc_7d96c28078d8a956",
-    pageId: "profile:acc_7d96c28078d8a956",
-    server50PageId: "profile:acc_7d96c28078d8a956",
+    id: "profile:acc_5f43157de5020f44",
+    pageId: "profile:acc_5f43157de5020f44",
+    server50PageId: "profile:acc_5f43157de5020f44",
     platform: "fb_profile",
     name: "FB · Nguyễn Ngọc",
     token: "",
@@ -44,7 +44,7 @@ const INITIAL_PAGES = [
     category: "Trang cá nhân Facebook",
     avatarUrl: "https://graph.facebook.com/100023413875667/picture?type=large",
     createdAt: "2026-11-25T00:00:00.000Z",
-    updatedAt: "2026-11-25T00:00:00.000Z"
+    updatedAt: "2026-12-03T00:00:00.000Z"
   },
   {
     id: "profile:acc_4285d32cedffb51f",
@@ -59,6 +59,33 @@ const INITIAL_PAGES = [
     avatarUrl: "https://graph.facebook.com/100004410069738/picture?type=large",
     createdAt: "2026-11-25T00:00:00.000Z",
     updatedAt: "2026-11-25T00:00:00.000Z"
+  },
+  {
+    id: "profile:acc_b9004ab45df614b1",
+    pageId: "profile:acc_b9004ab45df614b1",
+    server50PageId: "profile:acc_b9004ab45df614b1",
+    platform: "fb_profile",
+    name: "FB · Trâm Nhà Tốt SG",
+    token: "",
+    isDefault: false,
+    source: "server50-8889",
+    category: "Trang cá nhân Facebook",
+    avatarUrl: "https://graph.facebook.com/61583090257924/picture?type=large",
+    createdAt: "2026-12-02T00:00:00.000Z",
+    updatedAt: "2026-12-02T00:00:00.000Z"
+  },
+  {
+    id: "61583865746141",
+    pageId: "61583865746141",
+    server50PageId: "61583865746141",
+    name: "TRAM NHA TOT SG",
+    token: "",
+    isDefault: false,
+    source: "server50-8889",
+    category: "Người môi giới bất động sản",
+    avatarUrl: "https://graph.facebook.com/61583865746141/picture?type=large",
+    createdAt: "2026-12-02T00:00:00.000Z",
+    updatedAt: "2026-12-02T00:00:00.000Z"
   },
   {
     id: "100063820399874",
@@ -141,8 +168,8 @@ function dedupePages(rawPages = []) {
     const nameKey = normalizePageNameKey(item.name);
     if (!pid || !nameKey) continue;
 
-    // Skip stale removed threads account if replaced
-    if (pid === "threads:acc_bad950fd100190ff") continue;
+    // Skip stale removed accounts if replaced
+    if (pid === "threads:acc_bad950fd100190ff" || pid === "profile:acc_7d96c28078d8a956") continue;
     const builtin = INITIAL_PAGES.find(
       (ip) =>
         ip.pageId === pid ||

@@ -1540,6 +1540,7 @@
   box-sizing: border-box;
 }
 .social-actor-card {
+  position: relative;
   display: flex !important;
   align-items: center !important;
   gap: 6px;
@@ -1554,12 +1555,12 @@
   user-select: none;
   text-transform: none !important;
   letter-spacing: 0 !important;
-  transition: border-color 0.14s ease, background 0.14s ease;
+  transition: border-color 0.14s ease, background 0.14s ease, opacity 0.14s ease;
   min-width: 0 !important;
   max-width: 100%;
   box-sizing: border-box;
 }
-.social-actor-card:hover {
+.social-actor-card:hover:not(.is-disabled) {
   border-color: var(--forest, #283d34);
   background: #f8fbf9;
 }
@@ -1567,8 +1568,26 @@
   border-color: var(--forest, #283d34);
   background: var(--sage, #edf2ee);
 }
+.social-actor-card:has(input[type="checkbox"]:focus-visible) {
+  outline: 2px solid var(--forest, #283d34);
+  outline-offset: 2px;
+}
+.social-actor-card.is-disabled,
+.social-actor-card:has(input[type="checkbox"]:disabled) {
+  opacity: 0.5;
+  cursor: not-allowed;
+  background: #f8faf9;
+}
 .social-actor-card input[type="checkbox"] {
-  display: none !important;
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
 }
 .social-actor-avatar {
   width: 22px;

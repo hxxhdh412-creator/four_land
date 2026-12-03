@@ -124,21 +124,286 @@ async function controlQueueViaServer50({ payload, posterNode }) {
   throw lastErr || new Error("Không gửi được lệnh điều khiển hàng đợi tới Máy 50 (8889)");
 }
 
-async function fetchGroupPoolViaServer50({ payload, posterNode }) {
+function classifyServerGroupIntent(name = "") {
+  const s = String(name || "").toLowerCase();
+  const isRent = /(cho thuê|thuê nhà|thue nha|nhà thuê|nha thue|mặt bằng|mat bang|sang nhượng|sang nhuong|phòng trọ|phong tro|chdv|căn hộ dịch vụ|nhà nguyên căn.*thuê|thuê.*nguyên căn)/i.test(s);
+  const isSale = /(mua bán|mua ban|bán nhà|ban nha|nhà bán|nha ban|chính chủ bán|cần bán|đầu tư bất động sản|đầu tư bđs)/i.test(s);
+  const isGeneralBds = /(bất động sản|bds|bđs|nhà đất|nha dat|nhà phố|nha pho|căn hộ|can ho|chung cư|chung cu|ký gửi|ky gui|môi giới|moi gioi|nhà đẹp|biệt thự|tòa nhà|building)/i.test(s);
+  if (isRent && isSale) return "both";
+  if (isRent) return "rent";
+  if (isSale) return "sale";
+  if (isGeneralBds) return "both";
+  return "other";
+}
+
+function summarizeGroupPoolCounts(groups = []) {
+  let rent = 0;
+  let sale = 0;
+  let rentStrict = 0;
+  let saleStrict = 0;
+  for (const g of groups) {
+    const intent = g.intent || classifyServerGroupIntent(g.name);
+    if (intent === "rent") {
+      rent++;
+      rentStrict++;
+    } else if (intent === "sale") {
+      sale++;
+      saleStrict++;
+    } else if (intent === "both") {
+      rent++;
+      sale++;
+    }
+  }
+  return { all: groups.length, rent, sale, rentStrict, saleStrict };
+}
+
+const fanpageGroupCache = new Map();
+const FANPAGE_GROUP_CACHE_TTL_MS = 45_000;
+
+async function fetchCachedPageGroups(baseUrl, accId, s50PageId, { fresh = false, fetchImpl = fetch } = {}) {
+  const cacheKey = `${baseUrl}|${accId}|${s50PageId}`;
+  if (!fresh) {
+    const hit = fanpageGroupCache.get(cacheKey);
+    if (hit && Date.now() - hit.at < FANPAGE_GROUP_CACHE_TTL_MS) {
+      return hit.groups;
+    }
+  }
+  try {
+    const q = `cached=${fresh ? "0" : "1"}&actAs=${encodeURIComponent(s50PageId)}`;
+    const res = await fetchImpl(`${baseUrl}/api/accounts/${encodeURIComponent(accId)}/groups?${q}`, {
+      method: "GET",
+      signal: AbortSignal.timeout(fresh ? 35000 : 8000)
+    });
+    if (!res || !res.ok) return [];
+    const body = await res.json().catch(() => ({}));
+    const groups = Array.isArray(body?.groups) ? body.groups : [];
+    fanpageGroupCache.set(cacheKey, { at: Date.now(), groups });
+    return groups;
+  } catch (_) {
+    return [];
+  }
+}
+
+async function fetchGroupPoolViaServer50({ payload, posterNode, fetchImpl = fetch }) {
   const node = posterNode || DEFAULT_POSTER_NODE;
   const endpoints = [node.tunnelUrl, node.lanUrl].filter(Boolean).map((u) => String(u).replace(/\/+$/, ""));
+  const reqKeys = Array.isArray(payload?.actorKeys) ? payload.actorKeys.map((k) => String(k || "").trim()).filter(Boolean) : [];
+  const fresh = Boolean(payload?.fresh);
   let lastErr = null;
+
+  const knownPagesRaw = await getFacebookPages({ fetchImpl }).catch(() => []);
+  const candidateFanpages = (Array.isArray(knownPagesRaw) ? knownPagesRaw : []).filter((p) => {
+    const pid = String(p?.server50PageId || p?.pageId || "").trim();
+    return pid && !pid.startsWith("profile:") && !pid.startsWith("threads:");
+  });
+  const pageMetaByS50Id = new Map();
+  for (const pg of candidateFanpages) {
+    const s50Id = String(pg.server50PageId || pg.pageId).trim();
+    if (!pageMetaByS50Id.has(s50Id)) {
+      pageMetaByS50Id.set(s50Id, {
+        s50Id,
+        name: String(pg.name || "Fanpage").trim(),
+        avatarUrl: pg.avatarUrl || `https://graph.facebook.com/${pg.pageId || s50Id}/picture?type=large`
+      });
+    }
+  }
+
   for (const baseUrl of endpoints) {
     try {
-      const res = await fetch(`${baseUrl}/api/fourland/group-pool`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload || {}),
-        signal: AbortSignal.timeout(20000)
+      const [poolRes, accRes] = await Promise.all([
+        fetchImpl(`${baseUrl}/api/fourland/group-pool`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload || {}),
+          signal: AbortSignal.timeout(20000)
+        }),
+        fetchImpl(`${baseUrl}/api/accounts?platform=facebook`, {
+          method: "GET",
+          signal: AbortSignal.timeout(8000)
+        }).catch(() => null)
+      ]);
+      const data = await poolRes.json().catch(() => ({}));
+      if (!poolRes.ok || data.error) throw new Error(data.error || `Máy 50 (8889) trả về HTTP ${poolRes.status}`);
+
+      const fbAccounts = accRes && accRes.ok ? (await accRes.json().catch(() => [])) : [];
+      const activeAccounts = (Array.isArray(fbAccounts) ? fbAccounts : []).filter((a) => a?.id && a.status !== "bad");
+      const accById = new Map(activeAccounts.map((a) => [String(a.id), a]));
+
+      const rawActors = Array.isArray(data.actors) ? data.actors : [];
+      const nativeValidKeySet = new Set(rawActors.filter((a) => (a.groupCount || 0) > 0).map((a) => String(a.key)));
+
+      // Check cached page groups across active FB accounts for all known Fanpages
+      const discoveredPageGroups = new Map(); // actorKey -> { accId, s50Id, name, avatarUrl, groups }
+      if (activeAccounts.length > 0 && pageMetaByS50Id.size > 0) {
+        const probes = [];
+        for (const acc of activeAccounts) {
+          for (const [s50Id, meta] of pageMetaByS50Id.entries()) {
+            const actorKey = `${acc.id}::${s50Id}`;
+            const freshThis = fresh && reqKeys.includes(actorKey);
+            probes.push(
+              fetchCachedPageGroups(baseUrl, acc.id, s50Id, { fresh: freshThis, fetchImpl }).then((groups) => {
+                discoveredPageGroups.set(actorKey, {
+                  key: actorKey,
+                  accId: String(acc.id),
+                  s50Id,
+                  name: meta.name,
+                  avatarUrl: meta.avatarUrl,
+                  groups
+                });
+              })
+            );
+          }
+        }
+        await Promise.all(probes);
+      }
+
+      // Build unified actors: Profiles first, then Fanpages (deduped by s50Id, keeping highest groupCount)
+      const profileActors = [];
+      const pageActorsByS50 = new Map();
+
+      for (const a of rawActors) {
+        if (!a || !a.key) continue;
+        const [accId, actAs = ""] = String(a.key).split("::");
+        if (a.type === "profile" || !actAs) {
+          const accObj = accById.get(accId);
+          profileActors.push({
+            ...a,
+            type: "profile",
+            avatarUrl: a.avatarUrl || accObj?.picture || "/assets/brand/fourland-icon-192.png"
+          });
+        } else {
+          const meta = pageMetaByS50Id.get(actAs);
+          const disc = discoveredPageGroups.get(a.key);
+          const gCount = Math.max(Number(a.groupCount || 0), disc?.groups?.length || 0);
+          pageActorsByS50.set(actAs, {
+            ...a,
+            type: "page",
+            name: meta?.name || a.name,
+            avatarUrl: meta?.avatarUrl || a.avatarUrl || `https://graph.facebook.com/${actAs}/picture?type=large`,
+            groupCount: gCount
+          });
+        }
+      }
+
+      for (const item of discoveredPageGroups.values()) {
+        const prev = pageActorsByS50.get(item.s50Id);
+        const gCount = item.groups.length;
+        if (!prev || gCount > Number(prev.groupCount || 0)) {
+          if (gCount > 0 || !prev) {
+            pageActorsByS50.set(item.s50Id, {
+              key: item.key,
+              type: "page",
+              accountId: item.accId,
+              actAs: item.s50Id,
+              name: item.name,
+              avatarUrl: item.avatarUrl,
+              groupCount: gCount
+            });
+          }
+        }
+      }
+
+      const sortedPageActors = [...pageActorsByS50.values()].sort((a, b) => Number(b.groupCount || 0) - Number(a.groupCount || 0));
+      const mergedActors = [...profileActors, ...sortedPageActors];
+      const actorByKey = new Map(mergedActors.map((a) => [String(a.key), a]));
+
+      // Determine effective selected actor keys
+      let selectedKeys = reqKeys.filter((k) => {
+        const actor = actorByKey.get(k);
+        return actor && Number(actor.groupCount || 0) > 0;
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || data.error) throw new Error(data.error || `Máy 50 (8889) trả về HTTP ${res.status}`);
-      return data;
+      if (selectedKeys.length === 0 && mergedActors.length > 0) {
+        const defaultProfiles = profileActors.filter((a) => Number(a.groupCount || 0) > 0).map((a) => String(a.key));
+        const anyWithGroups = mergedActors.filter((a) => Number(a.groupCount || 0) > 0).map((a) => String(a.key));
+        selectedKeys = defaultProfiles.length > 0 ? defaultProfiles : (anyWithGroups.length > 0 ? [anyWithGroups[0]] : [String(mergedActors[0].key)]);
+      }
+
+      const nativeSelected = selectedKeys.filter((k) => nativeValidKeySet.has(k));
+      const extraSelected = selectedKeys.filter((k) => !nativeValidKeySet.has(k));
+
+      let baseGroups = Array.isArray(data.groups) ? data.groups : [];
+      const currentServerSelected = Array.isArray(data.selectedActorKeys) ? data.selectedActorKeys.map(String) : [];
+      if (
+        nativeSelected.length > 0 &&
+        (nativeSelected.length !== currentServerSelected.length || nativeSelected.some((k) => !currentServerSelected.includes(k)))
+      ) {
+        const res2 = await fetchImpl(`${baseUrl}/api/fourland/group-pool`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ actorKeys: nativeSelected, fresh }),
+          signal: AbortSignal.timeout(20000)
+        }).catch(() => null);
+        if (res2 && res2.ok) {
+          const d2 = await res2.json().catch(() => null);
+          if (d2 && Array.isArray(d2.groups)) baseGroups = d2.groups;
+        }
+      } else if (nativeSelected.length === 0) {
+        // Prevent Server 50 fallback profile groups from leaking in when ONLY an enriched Fanpage is selected
+        baseGroups = [];
+      }
+
+      if (extraSelected.length === 0 && nativeSelected.length > 0) {
+        return {
+          ...data,
+          actors: mergedActors,
+          selectedActorKeys: selectedKeys,
+          groups: baseGroups,
+          counts: summarizeGroupPoolCounts(baseGroups)
+        };
+      }
+
+      const groupById = new Map();
+      for (const g of baseGroups) {
+        const gid = String(g?.id || "").trim();
+        if (!gid) continue;
+        groupById.set(gid, {
+          ...g,
+          id: gid,
+          intent: g.intent || classifyServerGroupIntent(g.name),
+          actorKeys: Array.isArray(g.actorKeys) ? [...g.actorKeys] : [...nativeSelected],
+          actorNames: Array.isArray(g.actorNames) ? [...g.actorNames] : []
+        });
+      }
+
+      for (const extraKey of extraSelected) {
+        const actor = actorByKey.get(extraKey);
+        const [accId, actAs = ""] = extraKey.split("::");
+        if (!accId || !actAs) continue;
+        const disc = discoveredPageGroups.get(extraKey);
+        const extraGroups = disc ? disc.groups : await fetchCachedPageGroups(baseUrl, accId, actAs, { fresh, fetchImpl });
+        for (const g of extraGroups) {
+          const gid = String(g?.id || "").trim();
+          if (!gid) continue;
+          const existing = groupById.get(gid);
+          const aName = actor?.name || actAs;
+          if (existing) {
+            if (!existing.actorKeys.includes(extraKey)) existing.actorKeys.push(extraKey);
+            if (!existing.actorNames.includes(aName)) existing.actorNames.push(aName);
+            existing.memberCount = existing.actorKeys.length;
+          } else {
+            groupById.set(gid, {
+              id: gid,
+              name: String(g.name || gid),
+              picture: g.picture || "",
+              intent: classifyServerGroupIntent(g.name),
+              approval: g.approval || "unknown",
+              actorKeys: [extraKey],
+              actorNames: [aName],
+              memberCount: 1
+            });
+          }
+        }
+      }
+
+      const mergedGroups = [...groupById.values()];
+      return {
+        ...data,
+        ok: true,
+        actors: mergedActors,
+        selectedActorKeys: selectedKeys,
+        groups: mergedGroups,
+        counts: summarizeGroupPoolCounts(mergedGroups)
+      };
     } catch (err) {
       lastErr = err;
     }
@@ -615,3 +880,4 @@ module.exports.createHandler = createHandler;
 module.exports.filterReachableDraftImages = filterReachableDraftImages;
 module.exports.getPosterNodeConfig = getPosterNodeConfig;
 module.exports.savePosterNodeConfig = savePosterNodeConfig;
+module.exports.fetchGroupPoolViaServer50 = fetchGroupPoolViaServer50;

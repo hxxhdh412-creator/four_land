@@ -579,3 +579,65 @@ test("savePosterNodeConfig and getPosterNodeConfig persist tunnelUrl in SYSTEM_A
   const loaded = await getPosterNodeConfig(mockReq);
   assert.equal(loaded.tunnelUrl, "https://fresh-live-tunnel.trycloudflare.com");
 });
+
+test("fetchGroupPoolViaServer50 enriches Fanpage actors from pageGroupsCache and isolates Fanpage groups when selected", async () => {
+  const { fetchGroupPoolViaServer50 } = require("../api/_cms-facebook");
+  const mockFetch = async (url) => {
+    const u = String(url);
+    if (u.endsWith("/api/fourland/group-pool")) {
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          actors: [
+            { key: "acc_ngoc::", type: "profile", name: "Nguyễn Ngọc", groupCount: 500 },
+            { key: "acc_bich::100066639715025", type: "page", name: "FourLand", groupCount: 178 }
+          ],
+          selectedActorKeys: ["acc_ngoc::"],
+          groups: [{ id: "g_prof_1", name: "Cho Thuê Nhà Quận 1", intent: "rent" }]
+        })
+      };
+    }
+    if (u.includes("/api/accounts?platform=facebook")) {
+      return {
+        ok: true,
+        json: async () => [
+          { id: "acc_ngoc", platform: "facebook", status: "ok", label: "Nguyễn Ngọc" },
+          { id: "acc_bich", platform: "facebook", status: "ok", label: "Nguyễn Bích Ngọc" }
+        ]
+      };
+    }
+    if (u.includes("/api/accounts/acc_ngoc/groups") && u.includes("actAs=100083339924743")) {
+      return {
+        ok: true,
+        json: async () => ({
+          groups: [
+            { id: "g_page_1", name: "Mua Bán Nhà Đất TP.HCM" },
+            { id: "g_page_2", name: "Cho Thuê Mặt Bằng Sài Gòn" }
+          ]
+        })
+      };
+    }
+    return { ok: true, json: async () => ({ groups: [] }) };
+  };
+
+  const res = await fetchGroupPoolViaServer50({
+    payload: { actorKeys: ["acc_ngoc::100083339924743"], fresh: false },
+    posterNode: { tunnelUrl: "https://mock-s50.trycloudflare.com", lanUrl: "" },
+    fetchImpl: mockFetch
+  });
+
+  assert.equal(res.ok, true);
+  const ngocPage = res.actors.find((a) => a.key === "acc_ngoc::100083339924743");
+  assert.ok(ngocPage, "Ngọc Nhà Tốt Fanpage actor should be enriched from pageGroupsCache");
+  assert.equal(ngocPage.groupCount, 2);
+  assert.deepEqual(res.selectedActorKeys, ["acc_ngoc::100083339924743"]);
+  assert.deepEqual(
+    res.groups.map((g) => g.id),
+    ["g_page_1", "g_page_2"],
+    "Fallback profile groups must not leak when only an enriched Fanpage is selected"
+  );
+  assert.equal(res.counts.all, 2);
+  assert.equal(res.counts.sale, 1);
+  assert.equal(res.counts.rent, 1);
+});

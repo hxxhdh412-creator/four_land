@@ -2564,7 +2564,7 @@ if (byId('btnLogoutModal')) byId('btnLogoutModal').addEventListener('click', han
 // FACEBOOK POST STUDIO & COMPOSIO MCP CLIENT
 // ==========================================================================
 
-const DEFAULT_CMS_SERVER50_TUNNEL_URL = 'https://drink-owners-prayer-partnerships.trycloudflare.com';
+const DEFAULT_CMS_SERVER50_TUNNEL_URL = 'https://fellowship-sizes-surrey-sum.trycloudflare.com';
 const DEFAULT_CMS_SERVER50_LAN_URL = 'http://192.168.1.50:8889';
 const DEFAULT_CMS_LOCAL_ENGINE_URL = 'http://127.0.0.1:8788';
 
@@ -2712,23 +2712,29 @@ function renderCmsGroupActors() {
     return;
   }
 
-  const withGroups = rawActors.filter(a => (a.groupCount || 0) > 0);
-  const actors = withGroups.length ? withGroups : rawActors;
+  const selectableActors = rawActors.filter(a => (a.groupCount || 0) > 0);
+  const actors = rawActors;
   if (selAll) {
-    const checkedInTarget = actors.filter(a => fbState.selectedActorKeys.has(a.key)).length;
-    selAll.checked = checkedInTarget === actors.length && actors.length > 0;
-    selAll.indeterminate = checkedInTarget > 0 && checkedInTarget < actors.length;
+    const targetPool = selectableActors.length ? selectableActors : actors;
+    const checkedInTarget = targetPool.filter(a => fbState.selectedActorKeys.has(a.key)).length;
+    selAll.checked = checkedInTarget === targetPool.length && targetPool.length > 0;
+    selAll.indeterminate = checkedInTarget > 0 && checkedInTarget < targetPool.length;
   }
 
   grid.innerHTML = actors.map(a => {
-    const checked = fbState.selectedActorKeys.has(a.key);
     const gCnt = Number(a.groupCount || 0);
-    const tagTxt = a.type === 'page' ? 'Page' : 'FB';
-    const displayLabel = a.type === 'page' ? a.name : `FB · ${a.name}`;
+    const isDisabled = selectableActors.length > 0 && gCnt === 0;
+    const checked = !isDisabled && fbState.selectedActorKeys.has(a.key);
+    const isPage = a.type === 'page';
+    const tagTxt = isPage ? 'Page' : 'FB';
+    const displayLabel = isPage ? `Page · ${a.name}` : `FB · ${a.name}`;
     const avatar = a.avatarUrl || '/assets/brand/fourland-icon-192.png';
+    const titleHint = isDisabled
+      ? `${tagTxt}: ${a.name} (Chưa tham gia nhóm Facebook nào)`
+      : `${tagTxt}: ${a.name} (${gCnt} nhóm đã tham gia)`;
     return `
-      <label class="social-actor-card ${checked ? 'checked' : ''}" data-cms-actor-key="${escapeHtml(a.key)}" title="${escapeHtml(`${tagTxt}: ${a.name} (${gCnt} nhóm đã tham gia)`)}">
-        <input type="checkbox" value="${escapeHtml(a.key)}" ${checked ? 'checked' : ''}>
+      <label class="social-actor-card ${isPage ? 'is-page' : 'is-profile'} ${checked ? 'checked' : ''} ${isDisabled ? 'is-disabled' : ''}" data-cms-actor-key="${escapeHtml(a.key)}" title="${escapeHtml(titleHint)}">
+        <input type="checkbox" name="cmsFbGroupActor" value="${escapeHtml(a.key)}" ${checked ? 'checked' : ''} ${isDisabled ? 'disabled' : ''}>
         <img class="social-actor-avatar" src="${escapeHtml(avatar)}" alt="" referrerpolicy="no-referrer" onerror="this.src='/assets/brand/fourland-icon-192.png'">
         <span class="social-actor-name">${escapeHtml(displayLabel)}</span>
         <span class="social-actor-count">${gCnt}</span>
@@ -2740,11 +2746,20 @@ function renderCmsGroupActors() {
   }).join('');
 
   grid.querySelectorAll('.social-actor-card').forEach(card => {
-    card.addEventListener('click', (e) => {
-      e.preventDefault();
+    const cb = card.querySelector('input[type="checkbox"]');
+    if (!cb) return;
+    if (cb.disabled) {
+      card.addEventListener('click', (e) => {
+        e.preventDefault();
+        showToast('Fanpage này chưa tham gia nhóm Facebook nào');
+      });
+      return;
+    }
+    cb.addEventListener('change', () => {
       const key = card.dataset.cmsActorKey;
-      if (fbState.selectedActorKeys.has(key)) {
+      if (!cb.checked) {
         if (fbState.selectedActorKeys.size <= 1) {
+          cb.checked = true;
           showToast('Cần giữ ít nhất 1 kênh để đăng nhóm');
           return;
         }
@@ -2840,43 +2855,38 @@ async function loadCmsRevidGroups(_accountId, fresh = false) {
   box.innerHTML = `<div style="grid-column:1/-1;padding:12px;text-align:center;font-size:12px;color:#64748b;">Đang gộp kho nhóm từ các kênh đã chọn…</div>`;
   try {
     const reqKeys = Array.from(fbState.selectedActorKeys);
-    let pool = null;
-    try {
-      pool = await cmsRevidApi('POST', '/api/fourland/group-pool', { actorKeys: reqKeys, fresh });
-    } catch (_) {
-      const rawProxy = await fetch('/api/admin/v1/facebook/publish', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(cmsState.token ? { Authorization: `Bearer ${cmsState.token}` } : {})
-        },
-        body: JSON.stringify({ action: 'group-pool', actorKeys: reqKeys, fresh })
-      });
-      const pJson = await rawProxy.json().catch(() => ({}));
-      pool = pJson?.data || null;
-    }
+    const fetchCmsGroupPool = async (keys, isFresh) => {
+      if (fbState.nodeMode === 'local') {
+        return cmsRevidApi('POST', '/api/fourland/group-pool', { actorKeys: keys, fresh: isFresh });
+      }
+      try {
+        const rawProxy = await fetch('/api/admin/v1/facebook/publish', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(cmsState.token ? { Authorization: `Bearer ${cmsState.token}` } : {})
+          },
+          body: JSON.stringify({ action: 'group-pool', actorKeys: keys, fresh: isFresh })
+        });
+        const pJson = await rawProxy.json().catch(() => ({}));
+        if (pJson?.data && Array.isArray(pJson.data.actors)) return pJson.data;
+      } catch (_) {}
+      return cmsRevidApi('POST', '/api/fourland/group-pool', { actorKeys: keys, fresh: isFresh });
+    };
+    let pool = await fetchCmsGroupPool(reqKeys, fresh);
 
     if (pool && Array.isArray(pool.actors)) {
       fbState.groupActors = pool.actors;
       if (fbState.selectedActorKeys.size === 0 && pool.actors.length > 0) {
         const profileActors = pool.actors.filter(a => a.type === 'profile' && (a.groupCount || 0) > 0);
-        const initKeys = profileActors.length > 0 ? profileActors.map(a => a.key) : [pool.actors[0].key];
+        const anyActors = pool.actors.filter(a => (a.groupCount || 0) > 0);
+        const initKeys = profileActors.length > 0
+          ? profileActors.map(a => a.key)
+          : (anyActors.length > 0 ? [anyActors[0].key] : [pool.actors[0].key]);
         initKeys.forEach(k => fbState.selectedActorKeys.add(k));
-        if (initKeys.length > 1 || initKeys[0] !== (pool.selectedActorKeys || [])[0]) {
-          try {
-            pool = await cmsRevidApi('POST', '/api/fourland/group-pool', { actorKeys: initKeys, fresh: false });
-          } catch (_) {
-            const raw2 = await fetch('/api/admin/v1/facebook/publish', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                ...(cmsState.token ? { Authorization: `Bearer ${cmsState.token}` } : {})
-              },
-              body: JSON.stringify({ action: 'group-pool', actorKeys: initKeys, fresh: false })
-            });
-            const j2 = await raw2.json().catch(() => ({}));
-            pool = j2?.data || pool;
-          }
+        const curSel = Array.isArray(pool.selectedActorKeys) ? pool.selectedActorKeys : [];
+        if (initKeys.length !== curSel.length || initKeys.some(k => !curSel.includes(k))) {
+          pool = (await fetchCmsGroupPool(initKeys, false).catch(() => null)) || pool;
         }
       }
 
@@ -3235,8 +3245,10 @@ function renderFacebookChannels() {
     : (Array.isArray(fbPagesCache) && fbPagesCache.length > 0 ? fbPagesCache : [
         { pageId: '104363431784609', name: 'FourLand', isDefault: true },
         { pageId: '106656702112510', name: 'Ngọc Nhà Tốt', isDefault: false },
-        { pageId: 'profile:acc_7d96c28078d8a956', name: 'FB · Nguyễn Ngọc', avatarUrl: 'https://graph.facebook.com/100023413875667/picture?type=large', isDefault: false },
+        { pageId: 'profile:acc_5f43157de5020f44', name: 'FB · Nguyễn Ngọc', avatarUrl: 'https://graph.facebook.com/100023413875667/picture?type=large', isDefault: false },
         { pageId: 'profile:acc_4285d32cedffb51f', name: 'FB · Nguyễn Bích Ngọc', avatarUrl: 'https://graph.facebook.com/100004410069738/picture?type=large', isDefault: false },
+        { pageId: 'profile:acc_b9004ab45df614b1', name: 'FB · Trâm Nhà Tốt SG', avatarUrl: 'https://graph.facebook.com/61583090257924/picture?type=large', isDefault: false },
+        { pageId: '61583865746141', name: 'TRAM NHA TOT SG', avatarUrl: 'https://graph.facebook.com/61583865746141/picture?type=large', isDefault: false },
         { pageId: '100063820399874', name: 'Vinhomes Green Paradise', isDefault: false },
         { pageId: '61560150341552', name: 'Alpha - Giải Pháp Không Gian Sáng Tạo', isDefault: false },
         { pageId: '61566534021649', name: 'AI Business Hub', isDefault: false },
