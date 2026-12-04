@@ -2884,9 +2884,13 @@ async function loadCmsRevidGroups(_accountId, fresh = false) {
 
     if (pool && Array.isArray(pool.actors)) {
       fbState.groupActors = pool.actors;
+      const expiredKeySet = new Set(pool.actors.filter(a => a.sessionExpired || (a.groupCount || 0) <= 0).map(a => a.key));
+      for (const k of Array.from(fbState.selectedActorKeys)) {
+        if (expiredKeySet.has(k)) fbState.selectedActorKeys.delete(k);
+      }
       if (fbState.selectedActorKeys.size === 0 && pool.actors.length > 0) {
-        const profileActors = pool.actors.filter(a => a.type === 'profile' && (a.groupCount || 0) > 0);
-        const anyActors = pool.actors.filter(a => (a.groupCount || 0) > 0);
+        const profileActors = pool.actors.filter(a => a.type === 'profile' && !a.sessionExpired && (a.groupCount || 0) > 0);
+        const anyActors = pool.actors.filter(a => !a.sessionExpired && (a.groupCount || 0) > 0);
         const initKeys = profileActors.length > 0
           ? profileActors.map(a => a.key)
           : (anyActors.length > 0 ? [anyActors[0].key] : [pool.actors[0].key]);

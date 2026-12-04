@@ -2617,10 +2617,14 @@ async function loadRevidAccountGroups(_accountId, fresh = false) {
 
     if (pool && Array.isArray(pool.actors)) {
       fbPortalState.groupActors = pool.actors;
-      // Default selection on first load: select all personal profiles that have groups so load is balanced out of the box!
+      const expiredKeySet = new Set(pool.actors.filter(a => a.sessionExpired || (a.groupCount || 0) <= 0).map(a => a.key));
+      for (const k of Array.from(fbPortalState.selectedActorKeys)) {
+        if (expiredKeySet.has(k)) fbPortalState.selectedActorKeys.delete(k);
+      }
+      // Default selection on first load: select all active personal profiles that have groups so load is balanced out of the box!
       if (fbPortalState.selectedActorKeys.size === 0 && pool.actors.length > 0) {
-        const profileActors = pool.actors.filter(a => a.type === 'profile' && (a.groupCount || 0) > 0);
-        const anyActors = pool.actors.filter(a => (a.groupCount || 0) > 0);
+        const profileActors = pool.actors.filter(a => a.type === 'profile' && !a.sessionExpired && (a.groupCount || 0) > 0);
+        const anyActors = pool.actors.filter(a => !a.sessionExpired && (a.groupCount || 0) > 0);
         const initKeys = profileActors.length > 0
           ? profileActors.map(a => a.key)
           : (anyActors.length > 0 ? [anyActors[0].key] : [pool.actors[0].key]);
