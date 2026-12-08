@@ -3027,15 +3027,15 @@ function renderFacebookPortalChannels() {
   const rawPages = Array.isArray(fbPortalState.pages) && fbPortalState.pages.length > 0
     ? fbPortalState.pages
     : [
-        { pageId: '104363431784609', name: 'FourLand', isDefault: true },
-        { pageId: '106656702112510', name: 'Ngọc Nhà Tốt', isDefault: false },
-        { pageId: 'profile:acc_5f43157de5020f44', name: 'FB · Nguyễn Ngọc', avatarUrl: 'https://graph.facebook.com/100023413875667/picture?type=large', isDefault: false },
-        { pageId: 'profile:acc_4285d32cedffb51f', name: 'FB · Nguyễn Bích Ngọc', avatarUrl: 'https://graph.facebook.com/100004410069738/picture?type=large', isDefault: false },
-        { pageId: 'profile:acc_27f816e68b109c33', name: 'FB · Trâm Nhà Tốt SG', avatarUrl: 'https://graph.facebook.com/61583352946170/picture?type=large', isDefault: false },
-        { pageId: '61583865746141', name: 'TRAM NHA TOT SG', avatarUrl: 'https://graph.facebook.com/61583865746141/picture?type=large', isDefault: false },
-        { pageId: '100063820399874', name: 'Vinhomes Green Paradise', isDefault: false },
-        { pageId: '61560150341552', name: 'Alpha - Giải Pháp Không Gian Sáng Tạo', isDefault: false },
-        { pageId: '61566534021649', name: 'AI Business Hub', isDefault: false },
+        { pageId: '104363431784609', name: 'FourLand', avatarUrl: '/assets/brand/channels/page-fourland.jpg', isDefault: true },
+        { pageId: '106656702112510', name: 'Ngọc Nhà Tốt', avatarUrl: '/assets/brand/channels/page-ngoc-nha-tot.jpg', isDefault: false },
+        { pageId: 'profile:acc_5f43157de5020f44', name: 'FB · Nguyễn Ngọc', avatarUrl: '/assets/brand/channels/fb-nguyen-ngoc.jpg', isDefault: false },
+        { pageId: 'profile:acc_4285d32cedffb51f', name: 'FB · Nguyễn Bích Ngọc', avatarUrl: '/assets/brand/channels/fb-nguyen-bich-ngoc.jpg', isDefault: false },
+        { pageId: 'profile:acc_27f816e68b109c33', name: 'FB · Trâm Nhà Tốt SG', avatarUrl: '/assets/brand/channels/fb-tram-nha-tot-sg.jpg', isDefault: false },
+        { pageId: '61583865746141', name: 'TRAM NHA TOT SG', avatarUrl: '/assets/brand/channels/page-tram-nha-tot-sg.jpg', isDefault: false },
+        { pageId: '100063820399874', name: 'Vinhomes Green Paradise', avatarUrl: '/assets/brand/channels/page-vinhomes.jpg', isDefault: false },
+        { pageId: '61560150341552', name: 'Alpha - Giải Pháp Không Gian Sáng Tạo', avatarUrl: '/assets/brand/channels/page-alpha.jpg', isDefault: false },
+        { pageId: '61566534021649', name: 'AI Business Hub', avatarUrl: '/assets/brand/channels/page-ai-business-hub.jpg', isDefault: false },
         { pageId: 'threads:acc_f36e9f891e8afc27', name: 'Threads · @peter.digital_art', avatarUrl: '/assets/brand/threads-icon.svg', isDefault: false }
       ];
   const pages = dedupePortalPages(rawPages);
@@ -3099,14 +3099,15 @@ function updatePortalPublishButtonState() {
   const groupId = fbPortalState.selectedGroups.keys().next().value;
   const groups = fbPortalState.groups || [];
   const group = groupId ? groups.find(item => String(item.id) === groupId) : groups.find(item => item.picture);
+  const firstPageObj = pageId ? (fbPortalState.pages || []).find(p => String(p.pageId) === String(pageId)) : null;
   for (const [id, url] of [
-    ['fbPageDestinationPhoto', /^\d+$/.test(pageId) ? `https://graph.facebook.com/${pageId}/picture?type=large` : ''],
+    ['fbPageDestinationPhoto', firstPageObj?.avatarUrl || (/^\d+$/.test(pageId) ? `/api/admin/v1/facebook/poster-node?avatar=${pageId}` : '')],
     ['fbGroupDestinationPhoto', group?.picture || '']
   ]) {
     const photo = $(id);
     if (!photo || photo.getAttribute('src') === (url || null)) continue;
     photo.hidden = true;
-    if (/^https?:\/\//i.test(url)) photo.src = url;
+    if (/^(?:https?:\/\/|\/)/i.test(url)) photo.src = url;
     else photo.removeAttribute('src');
   }
 

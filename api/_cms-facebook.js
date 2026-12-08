@@ -9,7 +9,8 @@ const { isRentalProperty } = require("../server/cms-facebook");
 const {
   getFacebookPages,
   getFacebookPageById,
-  getDefaultFacebookPage
+  getDefaultFacebookPage,
+  resolveChannelAvatarUrl
 } = require("../server/cms-facebook-pages");
 const { sendError, supabaseRequest } = require("./_supabase");
 const { invalidatePropertiesCache } = require("./properties");
@@ -434,10 +435,18 @@ async function fetchGroupPoolViaServer50({ payload, posterNode, fetchImpl = fetc
       for (const pg of candidateFanpages) {
         const s50Id = String(pg.server50PageId || pg.pageId).trim();
         if (!pageMetaByS50Id.has(s50Id)) {
+          const pgName = String(pg.name || "Fanpage").trim();
           pageMetaByS50Id.set(s50Id, {
             s50Id,
-            name: String(pg.name || "Fanpage").trim(),
-            avatarUrl: pg.avatarUrl || `https://graph.facebook.com/${pg.pageId || s50Id}/picture?type=large`
+            name: pgName,
+            avatarUrl: resolveChannelAvatarUrl({
+              id: pg.id,
+              pageId: pg.pageId,
+              server50PageId: s50Id,
+              name: pgName,
+              type: "page",
+              avatarUrl: pg.avatarUrl
+            })
           });
         }
       }
@@ -499,22 +508,36 @@ async function fetchGroupPoolViaServer50({ payload, posterNode, fetchImpl = fetc
         const isExpired = fullAcc?.status === "bad";
         if (a.type === "profile" || !actAs) {
           const accObj = accById.get(accId) || fullAcc;
+          const profName = normalizeLegacyAccountName(a.name || accObj?.profileName || accObj?.label || "Facebook");
           profileActors.push({
             ...a,
             type: "profile",
-            name: normalizeLegacyAccountName(a.name || accObj?.profileName || accObj?.label || "Facebook"),
-            avatarUrl: a.avatarUrl || accObj?.picture || "/assets/brand/fourland-icon-192.png",
+            name: profName,
+            avatarUrl: resolveChannelAvatarUrl({
+              id: a.key,
+              server50PageId: accId,
+              name: profName,
+              type: "profile",
+              avatarUrl: accObj?.picture || a.avatarUrl
+            }),
             sessionExpired: isExpired
           });
         } else {
           const meta = pageMetaByS50Id.get(actAs);
           const disc = discoveredPageGroups.get(a.key);
           const gCount = isExpired ? 0 : Math.max(Number(a.groupCount || 0), disc?.groups?.length || 0);
+          const pName = meta?.name || a.name;
           pageActorsByS50.set(actAs, {
             ...a,
             type: "page",
-            name: meta?.name || a.name,
-            avatarUrl: meta?.avatarUrl || a.avatarUrl || `https://graph.facebook.com/${actAs}/picture?type=large`,
+            name: pName,
+            avatarUrl: resolveChannelAvatarUrl({
+              id: a.key,
+              server50PageId: actAs,
+              name: pName,
+              type: "page",
+              avatarUrl: meta?.avatarUrl || a.avatarUrl
+            }),
             groupCount: gCount,
             sessionExpired: isExpired
           });
@@ -980,6 +1003,41 @@ function createHandler({
   return async function handler(req, res) {
     if (req.url?.includes("/poster-node")) {
       if (req.method === "GET") {
+        const avatarMatch = String(req.url || "").match(/[?&]avatar=(\d{6,25})\b/);
+        if (avatarMatch) {
+          const fbId = avatarMatch[1];
+          const crawlerHeaders = {
+            "User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+            "Accept-Language": "vi-VN,vi;q=0.9"
+          };
+          try {
+            const htmlRes = await imageFetchImpl(`https://www.facebook.com/profile.php?id=${fbId}`, {
+              headers: crawlerHeaders,
+              signal: AbortSignal.timeout(5000)
+            });
+            const html = await htmlRes.text();
+            const og = html.match(/property="og:image"\s+content="([^"]+)"/i) || html.match(/content="([^"]+)"\s+property="og:image"/i);
+            if (og && og[1]) {
+              const imgUrl = og[1].replace(/&amp;/g, "&");
+              const imgRes = await imageFetchImpl(imgUrl, {
+                headers: crawlerHeaders,
+                signal: AbortSignal.timeout(5000)
+              });
+              if (imgRes && imgRes.ok) {
+                const buf = Buffer.from(await imgRes.arrayBuffer());
+                if (buf.length > 400 && typeof res.setHeader === "function") {
+                  res.setHeader("Content-Type", imgRes.headers?.get?.("content-type") || "image/jpeg");
+                  res.setHeader("Cache-Control", "public, max-age=86400, s-maxage=604800, stale-while-revalidate=604800");
+                  return res.status(200).end(buf);
+                }
+              }
+            }
+          } catch (_) {}
+          if (typeof res.setHeader === "function") {
+            res.setHeader("Location", "/assets/brand/fourland-icon-192.png");
+            return res.status(302).end();
+          }
+        }
         const node = await getPosterNodeConfig(request);
         return res.status(200).json({ ok: true, data: node });
       }

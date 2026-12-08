@@ -3487,14 +3487,15 @@ function updatePublishButtonState() {
   const groupId = fbState.selectedGroups.keys().next().value;
   const groups = fbState.groups || [];
   const group = groupId ? groups.find(item => String(item.id) === groupId) : groups.find(item => item.picture);
+  const firstPageObj = pageId ? (fbState.pages || []).find(p => String(p.pageId) === String(pageId)) : null;
   for (const [id, url] of [
-    ['fbPageDestinationPhoto', /^\d+$/.test(pageId) ? `https://graph.facebook.com/${pageId}/picture?type=large` : ''],
+    ['fbPageDestinationPhoto', firstPageObj?.avatarUrl || (/^\d+$/.test(pageId) ? `/api/admin/v1/facebook/poster-node?avatar=${pageId}` : '')],
     ['fbGroupDestinationPhoto', group?.picture || '']
   ]) {
     const photo = byId(id);
     if (!photo || photo.getAttribute('src') === (url || null)) continue;
     photo.hidden = true;
-    if (/^https?:\/\//i.test(url)) photo.src = url;
+    if (/^(?:https?:\/\/|\/)/i.test(url)) photo.src = url;
     else photo.removeAttribute('src');
   }
   if (fbState.mode === 'group') {

@@ -5,6 +5,90 @@
 const DEFAULT_PAGE_ID = process.env.FACEBOOK_PAGE_ID || "104363431784609";
 const DEFAULT_PAGE_NAME = process.env.FACEBOOK_PAGE_NAME || "FourLand";
 
+const CANONICAL_AVATARS_BY_ID = {
+  "104363431784609": "/assets/brand/channels/page-fourland.jpg",
+  "100066639715025": "/assets/brand/channels/page-fourland.jpg",
+  "106656702112510": "/assets/brand/channels/page-ngoc-nha-tot.jpg",
+  "100083339924743": "/assets/brand/channels/page-ngoc-nha-tot.jpg",
+  "61583865746141": "/assets/brand/channels/page-tram-nha-tot-sg.jpg",
+  "100063820399874": "/assets/brand/channels/page-vinhomes.jpg",
+  "61560150341552": "/assets/brand/channels/page-alpha.jpg",
+  "61566534021649": "/assets/brand/channels/page-ai-business-hub.jpg",
+  "profile:acc_5f43157de5020f44": "/assets/brand/channels/fb-nguyen-ngoc.jpg",
+  "acc_5f43157de5020f44": "/assets/brand/channels/fb-nguyen-ngoc.jpg",
+  "100023413875667": "/assets/brand/channels/fb-nguyen-ngoc.jpg",
+  "profile:acc_4285d32cedffb51f": "/assets/brand/channels/fb-nguyen-bich-ngoc.jpg",
+  "acc_4285d32cedffb51f": "/assets/brand/channels/fb-nguyen-bich-ngoc.jpg",
+  "100004410069738": "/assets/brand/channels/fb-nguyen-bich-ngoc.jpg",
+  "profile:acc_27f816e68b109c33": "/assets/brand/channels/fb-tram-nha-tot-sg.jpg",
+  "acc_27f816e68b109c33": "/assets/brand/channels/fb-tram-nha-tot-sg.jpg",
+  "61583352946170": "/assets/brand/channels/fb-tram-nha-tot-sg.jpg",
+  "threads:acc_f36e9f891e8afc27": "/assets/brand/threads-icon.svg",
+  "acc_f36e9f891e8afc27": "/assets/brand/threads-icon.svg"
+};
+
+const CANONICAL_AVATARS_BY_NAME = {
+  "fourland": "/assets/brand/channels/page-fourland.jpg",
+  "page · fourland": "/assets/brand/channels/page-fourland.jpg",
+  "ngọc nhà tốt": "/assets/brand/channels/page-ngoc-nha-tot.jpg",
+  "page · ngọc nhà tốt": "/assets/brand/channels/page-ngoc-nha-tot.jpg",
+  "tram nha tot sg": "/assets/brand/channels/page-tram-nha-tot-sg.jpg",
+  "page · tram nha tot sg": "/assets/brand/channels/page-tram-nha-tot-sg.jpg",
+  "vinhomes green paradise": "/assets/brand/channels/page-vinhomes.jpg",
+  "page · vinhomes green paradise": "/assets/brand/channels/page-vinhomes.jpg",
+  "alpha - giải pháp không gian sáng tạo": "/assets/brand/channels/page-alpha.jpg",
+  "page · alpha - giải pháp không gian sáng tạo": "/assets/brand/channels/page-alpha.jpg",
+  "ai business hub": "/assets/brand/channels/page-ai-business-hub.jpg",
+  "page · ai business hub": "/assets/brand/channels/page-ai-business-hub.jpg",
+  "nguyễn ngọc": "/assets/brand/channels/fb-nguyen-ngoc.jpg",
+  "fb · nguyễn ngọc": "/assets/brand/channels/fb-nguyen-ngoc.jpg",
+  "nguyễn bích ngọc": "/assets/brand/channels/fb-nguyen-bich-ngoc.jpg",
+  "fb · nguyễn bích ngọc": "/assets/brand/channels/fb-nguyen-bich-ngoc.jpg",
+  "fourland bds 2": "/assets/brand/channels/fb-nguyen-bich-ngoc.jpg",
+  "trâm nhà tốt sg": "/assets/brand/channels/fb-tram-nha-tot-sg.jpg",
+  "fb · trâm nhà tốt sg": "/assets/brand/channels/fb-tram-nha-tot-sg.jpg"
+};
+
+function resolveChannelAvatarUrl({ id = "", pageId = "", server50PageId = "", name = "", type = "", avatarUrl = "" } = {}) {
+  for (const rawKey of [id, pageId, server50PageId]) {
+    const k = String(rawKey || "").trim();
+    if (!k) continue;
+    if (CANONICAL_AVATARS_BY_ID[k]) return CANONICAL_AVATARS_BY_ID[k];
+    if (k.includes("::")) {
+      const [accPart, actPart] = k.split("::");
+      if (actPart && CANONICAL_AVATARS_BY_ID[actPart]) return CANONICAL_AVATARS_BY_ID[actPart];
+      if (!actPart && accPart && CANONICAL_AVATARS_BY_ID[accPart]) return CANONICAL_AVATARS_BY_ID[accPart];
+    }
+  }
+  const rawName = String(name || "").trim().toLowerCase().replace(/\s+/g, " ");
+  if (rawName) {
+    const prefixed = type === "page" && !rawName.startsWith("page") ? `page · ${rawName}` : (type === "profile" && !rawName.startsWith("fb") ? `fb · ${rawName}` : rawName);
+    if (CANONICAL_AVATARS_BY_NAME[prefixed]) return CANONICAL_AVATARS_BY_NAME[prefixed];
+    if (CANONICAL_AVATARS_BY_NAME[rawName]) return CANONICAL_AVATARS_BY_NAME[rawName];
+    if (/^threads\b/i.test(rawName)) return "/assets/brand/threads-icon.svg";
+  }
+
+  // For newly onboarded future Facebook accounts/Fanpages: avoid graph.facebook.com silhouette & expired scontent URLs
+  const cleanAvatar = String(avatarUrl || "").trim();
+  if (cleanAvatar.startsWith("/assets/brand/channels/") || cleanAvatar.startsWith("/api/admin/v1/facebook/poster-node?avatar=")) {
+    return cleanAvatar;
+  }
+  const graphUidMatch = cleanAvatar.match(/graph\.facebook\.com\/(\d{6,25})\/picture/i);
+  if (graphUidMatch) {
+    return `/api/admin/v1/facebook/poster-node?avatar=${graphUidMatch[1]}`;
+  }
+  for (const candidateId of [server50PageId, pageId, id]) {
+    const cid = String(candidateId || "").trim();
+    if (/^\d{6,25}$/.test(cid)) {
+      return `/api/admin/v1/facebook/poster-node?avatar=${cid}`;
+    }
+  }
+  if (cleanAvatar && !cleanAvatar.includes("/deleted/picture")) {
+    return cleanAvatar;
+  }
+  return "/assets/brand/fourland-icon-192.png";
+}
+
 const INITIAL_PAGES = [
   {
     id: DEFAULT_PAGE_ID,
@@ -15,7 +99,7 @@ const INITIAL_PAGES = [
     isDefault: true,
     source: "server50-8889",
     category: "Công ty phát triển bất động sản",
-    avatarUrl: `https://graph.facebook.com/${DEFAULT_PAGE_ID}/picture?type=large`,
+    avatarUrl: "/assets/brand/channels/page-fourland.jpg",
     createdAt: "2026-08-01T00:00:00.000Z",
     updatedAt: "2026-11-25T00:00:00.000Z"
   },
@@ -28,7 +112,7 @@ const INITIAL_PAGES = [
     isDefault: false,
     source: "server50-8889",
     category: "Người môi giới bất động sản",
-    avatarUrl: "https://graph.facebook.com/106656702112510/picture?type=large",
+    avatarUrl: "/assets/brand/channels/page-ngoc-nha-tot.jpg",
     createdAt: "2026-08-01T00:00:00.000Z",
     updatedAt: "2026-11-25T00:00:00.000Z"
   },
@@ -42,7 +126,7 @@ const INITIAL_PAGES = [
     isDefault: false,
     source: "server50-8889",
     category: "Trang cá nhân Facebook",
-    avatarUrl: "https://graph.facebook.com/100023413875667/picture?type=large",
+    avatarUrl: "/assets/brand/channels/fb-nguyen-ngoc.jpg",
     createdAt: "2026-11-25T00:00:00.000Z",
     updatedAt: "2026-12-03T00:00:00.000Z"
   },
@@ -56,7 +140,7 @@ const INITIAL_PAGES = [
     isDefault: false,
     source: "server50-8889",
     category: "Trang cá nhân Facebook",
-    avatarUrl: "https://graph.facebook.com/100004410069738/picture?type=large",
+    avatarUrl: "/assets/brand/channels/fb-nguyen-bich-ngoc.jpg",
     createdAt: "2026-11-25T00:00:00.000Z",
     updatedAt: "2026-11-25T00:00:00.000Z"
   },
@@ -70,7 +154,7 @@ const INITIAL_PAGES = [
     isDefault: false,
     source: "server50-8889",
     category: "Trang cá nhân Facebook",
-    avatarUrl: "https://graph.facebook.com/61583352946170/picture?type=large",
+    avatarUrl: "/assets/brand/channels/fb-tram-nha-tot-sg.jpg",
     createdAt: "2026-12-02T00:00:00.000Z",
     updatedAt: "2026-12-08T00:00:00.000Z"
   },
@@ -83,7 +167,7 @@ const INITIAL_PAGES = [
     isDefault: false,
     source: "server50-8889",
     category: "Người môi giới bất động sản",
-    avatarUrl: "https://graph.facebook.com/61583865746141/picture?type=large",
+    avatarUrl: "/assets/brand/channels/page-tram-nha-tot-sg.jpg",
     createdAt: "2026-12-02T00:00:00.000Z",
     updatedAt: "2026-12-02T00:00:00.000Z"
   },
@@ -96,7 +180,7 @@ const INITIAL_PAGES = [
     isDefault: false,
     source: "server50-8889",
     category: "Bất động sản",
-    avatarUrl: "https://graph.facebook.com/100063820399874/picture?type=large",
+    avatarUrl: "/assets/brand/channels/page-vinhomes.jpg",
     createdAt: "2026-11-25T00:00:00.000Z",
     updatedAt: "2026-11-25T00:00:00.000Z"
   },
@@ -109,7 +193,7 @@ const INITIAL_PAGES = [
     isDefault: false,
     source: "server50-8889",
     category: "Thiết kế & Kiến trúc",
-    avatarUrl: "/assets/brand/fourland-icon-192.png",
+    avatarUrl: "/assets/brand/channels/page-alpha.jpg",
     createdAt: "2026-11-25T00:00:00.000Z",
     updatedAt: "2026-11-25T00:00:00.000Z"
   },
@@ -122,7 +206,7 @@ const INITIAL_PAGES = [
     isDefault: false,
     source: "server50-8889",
     category: "Doanh nghiệp & Công nghệ",
-    avatarUrl: "/assets/brand/fourland-icon-192.png",
+    avatarUrl: "/assets/brand/channels/page-ai-business-hub.jpg",
     createdAt: "2026-11-25T00:00:00.000Z",
     updatedAt: "2026-11-25T00:00:00.000Z"
   },
@@ -186,13 +270,10 @@ function dedupePages(rawPages = []) {
     const canonicalS50 = builtin ? builtin.server50PageId : (s50Id || pid);
 
     if (byId.has(canonicalId) || (canonicalS50 && byId.has(canonicalS50)) || byName.has(nameKey)) {
-      // Preserve isDefault or fresh avatarUrl if merging
       const existing = byName.get(nameKey);
       if (existing) {
         if (item.isDefault) existing.isDefault = true;
-        if (item.avatarUrl && item.source === "server50-8889" && (!existing.avatarUrl || existing.avatarUrl.startsWith("/assets/"))) {
-          existing.avatarUrl = item.avatarUrl;
-        }
+        existing.avatarUrl = resolveChannelAvatarUrl(existing);
       }
       continue;
     }
@@ -201,15 +282,22 @@ function dedupePages(rawPages = []) {
       continue;
     }
 
+    const resolvedName = String(item.name || builtin?.name || "Fanpage").trim();
     const merged = {
       ...(builtin || {}),
       ...item,
       id: canonicalId,
       pageId: canonicalId,
       server50PageId: canonicalS50,
-      name: String(item.name || builtin?.name || "Fanpage").trim(),
+      name: resolvedName,
       source: item.source === "composio" ? "server50-8889" : (item.source || "server50-8889"),
-      avatarUrl: item.avatarUrl || builtin?.avatarUrl || `https://graph.facebook.com/${canonicalId}/picture?type=large`
+      avatarUrl: resolveChannelAvatarUrl({
+        id: canonicalId,
+        pageId: canonicalId,
+        server50PageId: canonicalS50,
+        name: resolvedName,
+        avatarUrl: builtin?.avatarUrl || item.avatarUrl
+      })
     };
 
     byId.add(canonicalId);
@@ -359,16 +447,25 @@ async function savePersistentPages(pages) {
 
 function sanitizePage(page) {
   if (!page) return null;
+  const pid = String(page.pageId || page.id);
+  const s50Id = page.server50PageId ? String(page.server50PageId) : "";
+  const cleanName = String(page.name || "Fanpage").trim();
   return {
     id: String(page.id || page.pageId),
-    pageId: String(page.pageId || page.id),
-    ...(page.server50PageId ? { server50PageId: String(page.server50PageId) } : {}),
-    name: String(page.name || "Fanpage").trim(),
+    pageId: pid,
+    ...(s50Id ? { server50PageId: s50Id } : {}),
+    name: cleanName,
     isDefault: Boolean(page.isDefault),
     hasToken: Boolean(page.token && page.token.trim()),
     source: page.source || "server50-8889",
     category: page.category || "Trang Facebook",
-    avatarUrl: page.avatarUrl || `https://graph.facebook.com/${page.pageId || page.id}/picture?type=large`,
+    avatarUrl: resolveChannelAvatarUrl({
+      id: page.id,
+      pageId: pid,
+      server50PageId: s50Id,
+      name: cleanName,
+      avatarUrl: page.avatarUrl
+    }),
     createdAt: page.createdAt || new Date().toISOString(),
     updatedAt: page.updatedAt || new Date().toISOString()
   };
@@ -448,15 +545,22 @@ async function fetchServer50Pages({ fetchImpl = fetch } = {}) {
         const keepId = (pid.startsWith("profile:") || pid.startsWith("threads:"))
           ? pid
           : (existingIndex >= 0 ? dynamicPagesStore[existingIndex].pageId : pid);
+        const cleanSpName = String(sp.name || "").trim();
         const pageObj = {
           id: keepId,
           pageId: keepId,
           server50PageId: pid,
-          name: String(sp.name || "").trim(),
+          name: cleanSpName,
           token: existingIndex >= 0 ? dynamicPagesStore[existingIndex].token : "",
           source: "server50-8889",
           category: "Fanpage kết nối Máy 50 (8889)",
-          avatarUrl: sp.picture || `https://graph.facebook.com/${keepId}/picture?type=large`,
+          avatarUrl: resolveChannelAvatarUrl({
+            id: keepId,
+            pageId: keepId,
+            server50PageId: pid,
+            name: cleanSpName,
+            avatarUrl: sp.picture
+          }),
           isDefault: existingIndex >= 0 ? dynamicPagesStore[existingIndex].isDefault : normName === "fourland",
           createdAt: existingIndex >= 0 ? dynamicPagesStore[existingIndex].createdAt : new Date().toISOString(),
           updatedAt: new Date().toISOString()
@@ -647,5 +751,6 @@ module.exports = {
   deleteFacebookPage,
   sanitizePage,
   loadPersistentPages,
-  savePersistentPages
+  savePersistentPages,
+  resolveChannelAvatarUrl
 };
