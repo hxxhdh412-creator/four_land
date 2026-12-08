@@ -49,6 +49,79 @@ test('public listing no longer busts CDN cache and uses responsive card images',
   assert.match(app, /function cardImageAttrs\(/);
   assert.match(app, /prefetch=1&id=/);
   assert.match(app, /new AbortController\(\)/);
+  assert.match(app, /if\(index<2\)\{\s*return `src="\$\{escapeHtml\(src\)\}"\$\{srcset\} fetchpriority="high" decoding="async"`/);
+  assert.match(app, /function invalidateClientDataCache\(/);
+});
+
+test('two-stage slim query reconstructs slim data_json booleans, views, and card specs without full data_json', () => {
+  const {
+    normalizeSlimPropertyRow,
+    SLIM_PROPERTIES_SELECT
+  } = require('../api/properties');
+
+  assert.ok(!SLIM_PROPERTIES_SELECT.split(',').includes('data_json'), 'Stage-1 select must not pull full data_json blob');
+  assert.ok(!SLIM_PROPERTIES_SELECT.includes('property_images('), 'Stage-1 select must not pull all nested property_images');
+
+  const normalized = normalizeSlimPropertyRow({
+    property_id: 'BDS-SLIM-1',
+    address: '101 Thành Thái',
+    dj_featured: 'true',
+    dj_rented: 'false',
+    dj_views: '42',
+    dj_beds: '4 PN',
+    dj_baths: '',
+    dj_area: '52 m²',
+    dj_dims: '4x13'
+  });
+
+  assert.equal(normalized.dj_featured, undefined);
+  assert.equal(normalized.dj_rented, undefined);
+  assert.deepEqual(normalized.data_json, {
+    is_featured: true,
+    view_count: 42,
+    property: {
+      bedrooms: '4 PN',
+      area: '52 m²',
+      dimensions: '4x13'
+    }
+  });
+
+  const card = toCardRow(normalized);
+  assert.deepEqual(card.data_json, {
+    property: {
+      bedrooms: '4 PN',
+      area: '52 m²',
+      dimensions: '4x13'
+    }
+  });
+
+  const plain = normalizeSlimPropertyRow({
+    property_id: 'BDS-SLIM-2',
+    dj_featured: 'false',
+    dj_rented: null,
+    dj_views: '0',
+    dj_beds: null,
+    dj_baths: null,
+    dj_area: null,
+    dj_dims: null
+  });
+  assert.equal(plain.data_json, null);
+});
+
+test('vercel.json preserves Edge Cache-Control headers for /api/* routes', () => {
+  const vercelConfig = JSON.parse(
+    fs.readFileSync(path.join(__dirname, '..', 'vercel.json'), 'utf8')
+  );
+  const catchAllRule = (vercelConfig.headers || []).find(r => r.source === '/(.*)');
+  assert.ok(catchAllRule, 'Expected global security header rule');
+  const catchAllHasCacheControl = (catchAllRule.headers || []).some(
+    h => String(h.key || '').toLowerCase() === 'cache-control'
+  );
+  assert.equal(
+    catchAllHasCacheControl,
+    false,
+    'Global /(.*) rule must not overwrite s-maxage / private Cache-Control headers on /api/* endpoints'
+  );
 });
 
 test('detail API skips view counting for prefetch requests', () => {

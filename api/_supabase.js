@@ -58,24 +58,49 @@ async function supabaseRequest(route, options = {}) {
     const hasExplicitOffset = searchParams.has("offset");
 
     if (Number.isFinite(requestedLimit) && requestedLimit > POSTGREST_MAX_ROWS && !hasExplicitOffset) {
-      const firstResult = await supabaseSingleRequest(route, options);
+      const firstResult = await supabaseSingleRequest(route, { ...options, count: true });
       const allRows = Array.isArray(firstResult.data) ? [...firstResult.data] : [];
       const totalCount = firstResult.count;
 
-      while (
-        allRows.length >= POSTGREST_MAX_ROWS &&
-        allRows.length < requestedLimit &&
-        allRows.length % POSTGREST_MAX_ROWS === 0
-      ) {
-        const pageParams = new URLSearchParams(searchParams);
-        const remaining = requestedLimit - allRows.length;
-        pageParams.set("limit", String(Math.min(POSTGREST_MAX_ROWS, remaining)));
-        pageParams.set("offset", String(allRows.length));
-        const nextResult = await supabaseSingleRequest(`${tablePath}?${pageParams}`, options);
-        const nextBatch = Array.isArray(nextResult.data) ? nextResult.data : [];
-        if (nextBatch.length === 0) break;
-        allRows.push(...nextBatch);
-        if (nextBatch.length < POSTGREST_MAX_ROWS) break;
+      if (allRows.length >= POSTGREST_MAX_ROWS && totalCount > allRows.length) {
+        const targetTotal = Math.min(requestedLimit, totalCount);
+        const offsets = [];
+        for (let off = allRows.length; off < targetTotal; off += POSTGREST_MAX_ROWS) {
+          offsets.push(off);
+        }
+        const CONCURRENCY = 6;
+        for (let i = 0; i < offsets.length; i += CONCURRENCY) {
+          const wave = offsets.slice(i, i + CONCURRENCY);
+          const batchResults = await Promise.all(
+            wave.map((off) => {
+              const pageParams = new URLSearchParams(searchParams);
+              pageParams.set("limit", String(Math.min(POSTGREST_MAX_ROWS, targetTotal - off)));
+              pageParams.set("offset", String(off));
+              return supabaseSingleRequest(`${tablePath}?${pageParams}`, options);
+            })
+          );
+          for (const res of batchResults) {
+            if (Array.isArray(res.data) && res.data.length > 0) {
+              allRows.push(...res.data);
+            }
+          }
+        }
+      } else {
+        while (
+          allRows.length >= POSTGREST_MAX_ROWS &&
+          allRows.length < requestedLimit &&
+          allRows.length % POSTGREST_MAX_ROWS === 0
+        ) {
+          const pageParams = new URLSearchParams(searchParams);
+          const remaining = requestedLimit - allRows.length;
+          pageParams.set("limit", String(Math.min(POSTGREST_MAX_ROWS, remaining)));
+          pageParams.set("offset", String(allRows.length));
+          const nextResult = await supabaseSingleRequest(`${tablePath}?${pageParams}`, options);
+          const nextBatch = Array.isArray(nextResult.data) ? nextResult.data : [];
+          if (nextBatch.length === 0) break;
+          allRows.push(...nextBatch);
+          if (nextBatch.length < POSTGREST_MAX_ROWS) break;
+        }
       }
 
       return {

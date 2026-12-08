@@ -59,8 +59,30 @@
     window.FOURLAND_ONESIGNAL_APP_ID = "524d4fcf-2075-4aaf-8862-a306e670f31d";
   </script>
 
-  <link rel="stylesheet" href="/assets/app.css?v=20261208-tab-fix-v50">
-  <link rel="stylesheet" href="/assets/facebook-studio.css?v=20261208-tab-fix-v50">
+  <link rel="preconnect" href="https://drive.google.com">
+  <link rel="stylesheet" href="/assets/app.css?v=20261208-fast-home-v51">
+  <link rel="stylesheet" href="/assets/facebook-studio.css?v=20261208-fast-home-v51">
+  <script>
+    (function () {
+      try {
+        if (location.hash && location.hash.indexOf("q=") !== -1) return;
+        var raw = localStorage.getItem("fourland_access_session_v1");
+        if (raw && raw.indexOf('"admin"') !== -1) return;
+        var headers = {};
+        var dev = localStorage.getItem("fourland_device_id_v1");
+        if (dev) headers["X-Fourland-Device"] = dev;
+        if (raw) {
+          var parsed = JSON.parse(raw);
+          if (parsed && parsed.token && (!parsed.expiresAt || Number(parsed.expiresAt) > Date.now())) {
+            headers["X-Fourland-Access"] = parsed.token;
+          }
+        }
+        var opts = { credentials: "same-origin", headers: headers };
+        window.__flBootFacets = fetch("/api/facets", opts).then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; });
+        window.__flBootProps = fetch("/api/properties?page=1&pageSize=24", opts).then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; });
+      } catch (_) {}
+    })();
+  </script>
 
   <!-- Schema.org JSON-LD Structured Data -->
   <script type="application/ld+json">
@@ -789,7 +811,7 @@
     </div>
   </dialog>
 
-  <script src="/assets/app.js?v=20261208-tab-fix-v50" defer></script>
+  <script src="/assets/app.js?v=20261208-fast-home-v51" defer></script>
 </body>
 
 </html>

@@ -2,7 +2,14 @@ const { sendError, supabaseRequest } = require("./_supabase");
 
 let cachedFacets = null;
 let cachedFacetsTime = 0;
-const FACETS_TTL_MS = 60000; // 1 phút cache RAM
+let facetsFetchInFlight = null;
+const FACETS_TTL_MS = 300000; // 5 phút cache RAM (xóa ngay khi Admin thay đổi dữ liệu)
+
+function invalidateFacetsCache() {
+  cachedFacets = null;
+  cachedFacetsTime = 0;
+  facetsFetchInFlight = null;
+}
 
 const CANONICAL_DISTRICTS = [
   "Quận 1", "Quận 2", "Quận 3", "Quận 4", "Quận 5", "Quận 6",
@@ -197,28 +204,64 @@ function uniqueCaseInsensitive(items, normalizer = (x) => String(x || "").trim()
   return Array.from(map.values()).sort((a, b) => a.localeCompare(b, "vi", { numeric: true }));
 }
 
+function buildFacetsPayload(rows) {
+  const list = Array.isArray(rows) ? rows : [];
+  return {
+    ok: true,
+    districts: uniqueCaseInsensitive(list.map(r => r.district), normalizeDistrictFacet),
+    wards: uniqueCaseInsensitive(list.map(r => r.ward), normalizeWardFacet),
+    streets: uniqueCaseInsensitive(list.map(r => r.street), normalizeStreetFacet),
+    types: uniqueCaseInsensitive(list.map(r => r.property_type), normalizePropertyTypeFacet)
+  };
+}
+
 async function handler(req, res) {
   if (req.method !== "GET") return res.status(405).json({ ok: false, error: "Method Not Allowed" });
   try {
     const now = Date.now();
-    if (cachedFacets && (now - cachedFacetsTime < FACETS_TTL_MS)) {
+    const bypassCache = req.query && req.query.fresh === "1";
+    if (!bypassCache && cachedFacets && (now - cachedFacetsTime < FACETS_TTL_MS)) {
       res.setHeader("Cache-Control", "public, max-age=60, s-maxage=300, stale-while-revalidate=3600");
       return res.status(200).json(cachedFacets);
     }
 
-    const result = await supabaseRequest("properties?select=district,ward,street,property_type&status=neq.archived&order=district.asc&limit=5000");
-    
-    cachedFacets = {
-      ok: true,
-      districts: uniqueCaseInsensitive((result.data || []).map(r => r.district), normalizeDistrictFacet),
-      wards: uniqueCaseInsensitive((result.data || []).map(r => r.ward), normalizeWardFacet),
-      streets: uniqueCaseInsensitive((result.data || []).map(r => r.street), normalizeStreetFacet),
-      types: uniqueCaseInsensitive((result.data || []).map(r => r.property_type), normalizePropertyTypeFacet)
-    };
-    cachedFacetsTime = now;
+    // Tái sử dụng ngay RAM cache của /api/properties nếu đã có sẵn trong cùng tiến trình (~1ms, 0 query DB)
+    if (!bypassCache) {
+      try {
+        const propsMod = require("./properties");
+        const warmRows = propsMod && typeof propsMod.peekCachedActiveRows === "function"
+          ? propsMod.peekCachedActiveRows()
+          : null;
+        if (Array.isArray(warmRows) && warmRows.length > 0) {
+          cachedFacets = buildFacetsPayload(warmRows);
+          cachedFacetsTime = now;
+          res.setHeader("Cache-Control", "public, max-age=60, s-maxage=300, stale-while-revalidate=3600");
+          return res.status(200).json(cachedFacets);
+        }
+      } catch (_) {}
+    }
 
-    res.setHeader("Cache-Control", "public, max-age=60, s-maxage=300, stale-while-revalidate=3600");
-    res.status(200).json(cachedFacets);
+    if (!bypassCache && facetsFetchInFlight) {
+      const shared = await facetsFetchInFlight;
+      res.setHeader("Cache-Control", "public, max-age=60, s-maxage=300, stale-while-revalidate=3600");
+      return res.status(200).json(shared);
+    }
+
+    const task = supabaseRequest("properties?select=district,ward,street,property_type&status=neq.archived&order=district.asc&limit=5000")
+      .then((result) => {
+        const built = buildFacetsPayload(result.data || []);
+        cachedFacets = built;
+        cachedFacetsTime = Date.now();
+        return built;
+      });
+    facetsFetchInFlight = task;
+    try {
+      const payload = await task;
+      res.setHeader("Cache-Control", bypassCache ? "no-store, max-age=0" : "public, max-age=60, s-maxage=300, stale-while-revalidate=3600");
+      res.status(200).json(payload);
+    } finally {
+      if (facetsFetchInFlight === task) facetsFetchInFlight = null;
+    }
   } catch (error) {
     if (cachedFacets) {
       return res.status(200).json(cachedFacets);
@@ -228,6 +271,7 @@ async function handler(req, res) {
 }
 
 module.exports = handler;
+module.exports.invalidateFacetsCache = invalidateFacetsCache;
 module.exports.normalizeWardFacet = normalizeWardFacet;
 module.exports.normalizeDistrictFacet = normalizeDistrictFacet;
 module.exports.normalizeStreetFacet = normalizeStreetFacet;

@@ -388,13 +388,18 @@ function formatVietnamFullDateTime(isoString){
 }
 
 function driveImage(url,width=1400){const value=String(url||'');const match=value.match(/\/d\/([\w-]+)/)||value.match(/[?&]id=([\w-]+)/);return match?`https://drive.google.com/thumbnail?id=${match[1]}&sz=w${width}`:value}
-// Ảnh thẻ: dùng bản 320/480/720px theo màn hình thay vì 1400px; 4 ảnh đầu ưu tiên tải ngay
+// Ảnh thẻ: dùng bản 320/480/720px theo màn hình thay vì 1400px; chỉ nâng fetchpriority="high" cho tối đa 2 ảnh LCP đầu tiên
 function cardImageAttrs(url,index){
   const src=driveImage(url,480);
   const isDrive=/drive\.google\.com\/thumbnail\?id=/.test(src);
   const srcset=isDrive?` srcset="${escapeHtml(driveImage(url,320))} 320w, ${escapeHtml(src)} 480w, ${escapeHtml(driveImage(url,720))} 720w" sizes="(max-width: 640px) 50vw, (max-width: 1100px) 34vw, 320px"`:'';
-  const eager=index<4;
-  return `src="${escapeHtml(src)}"${srcset} loading="${eager?'eager':'lazy'}" decoding="async"${eager?' fetchpriority="high"':''}`;
+  if(index<2){
+    return `src="${escapeHtml(src)}"${srcset} fetchpriority="high" decoding="async"`;
+  }
+  if(index<4){
+    return `src="${escapeHtml(src)}"${srcset} decoding="async"`;
+  }
+  return `src="${escapeHtml(src)}"${srcset} loading="lazy" decoding="async"`;
 }
 function values(){
   const isFavTab = state.filterTab === 'favorites';
@@ -417,6 +422,7 @@ function values(){
     archived:state.viewArchived?'only':'',
     featured:state.filterTab==='featured'?'1':'',
     ids:isFavTab?favIds.join(','):'',
+    fresh:state.forceFreshNextLoad?'1':'',
     _t:state.adminUnlocked?Date.now():'' // Chỉ admin cần bỏ qua cache; khách dùng CDN + cache trình duyệt
   };
 }
@@ -581,7 +587,19 @@ function setDistrictOptions(items) {
   });
 })();
 
-async function loadFacets(){try{const data=await api('/api/facets');state.facets=data;setDistrictOptions(data.districts);setOptions('ward',data.wards,'Tất cả phường xã');setOptions('street',data.streets,'Tất cả tuyến đường');setOptions('type',data.types,'Tất cả loại hình')}catch{}}
+async function loadFacets(){
+  try{
+    const bootPromise=window.__flBootFacets;
+    window.__flBootFacets=null;
+    const bootData=bootPromise?await bootPromise:null;
+    const data=(bootData&&bootData.ok!==false&&Array.isArray(bootData.districts))?bootData:await api('/api/facets');
+    state.facets=data;
+    setDistrictOptions(data.districts);
+    setOptions('ward',data.wards,'Tất cả phường xã');
+    setOptions('street',data.streets,'Tất cả tuyến đường');
+    setOptions('type',data.types,'Tất cả loại hình');
+  }catch{}
+}
 function skeleton(){
   return Array.from({length:8},()=>`
     <div class="skeleton">
@@ -606,31 +624,57 @@ function dismissSplash(){
 }
 setTimeout(dismissSplash,900);
 
-// ===== Lớp dữ liệu kiểu SaaS: Stale-While-Revalidate + prefetch =====
+// ===== Lớp dữ liệu kiểu SaaS: Stale-While-Revalidate + prefetch phân quyền =====
 const LIST_CACHE_TTL=120000;      // giữ kết quả bộ lọc 2 phút
-const LIST_FRESH_MS=20000;        // dưới 20s coi là mới, không cần gọi lại
+const LIST_FRESH_MS=25000;        // dưới 25s coi là mới, không cần gọi lại
 const DETAIL_PREFETCH_TTL=60000;
 const listCache=new Map();
 const detailPrefetchCache=new Map();
 let listController=null;
-function listKey(query){const copy={...query};delete copy._t;return params(copy).toString()}
+function currentListCacheScope(){
+  return `${state.authRole||'guest'}:${state.viewArchived?'archived':'active'}`;
+}
+function canPersistListToSession(){
+  return !state.adminUnlocked&&!state.ctvUnlocked&&!state.viewArchived;
+}
+function listKey(query){
+  const copy={...query};
+  delete copy._t;
+  delete copy.fresh;
+  return `${currentListCacheScope()}|${params(copy).toString()}`;
+}
 function readListCache(key){
   const now=Date.now();
   const hit=listCache.get(key);
   if(hit&&now-hit.time<LIST_CACHE_TTL)return hit;
-  try{
-    const raw=sessionStorage.getItem('fl:list:'+key);
-    if(raw){const parsed=JSON.parse(raw);if(parsed&&now-parsed.time<LIST_CACHE_TTL){listCache.set(key,parsed);return parsed}}
-  }catch{}
+  if(canPersistListToSession()){
+    try{
+      const raw=sessionStorage.getItem('fl:list:'+key);
+      if(raw){const parsed=JSON.parse(raw);if(parsed&&now-parsed.time<LIST_CACHE_TTL){listCache.set(key,parsed);return parsed}}
+    }catch{}
+  }
   return null;
 }
 function writeListCache(key,data){
   const entry={data,time:Date.now()};
   listCache.set(key,entry);
-  if(listCache.size>40)listCache.delete(listCache.keys().next().value);
-  try{sessionStorage.setItem('fl:list:'+key,JSON.stringify(entry))}catch{}
+  if(listCache.size>50)listCache.delete(listCache.keys().next().value);
+  if(canPersistListToSession()){
+    try{sessionStorage.setItem('fl:list:'+key,JSON.stringify(entry))}catch{}
+  }
 }
-function canUseListCache(){return !state.adminUnlocked&&!state.viewArchived}
+function invalidateClientDataCache({forceServerFresh=false}={}){
+  listCache.clear();
+  detailPrefetchCache.clear();
+  try{
+    for(let i=sessionStorage.length-1;i>=0;i--){
+      const k=sessionStorage.key(i);
+      if(k&&k.startsWith('fl:list:'))sessionStorage.removeItem(k);
+    }
+  }catch{}
+  if(forceServerFresh)state.forceFreshNextLoad=true;
+}
+function canUseListCache(){return !state.forceFreshNextLoad}
 function saveDataMode(){try{return Boolean(navigator.connection&&navigator.connection.saveData)}catch{return false}}
 function topProgress(active){
   let bar=$('topProgress');
@@ -666,7 +710,7 @@ function prefetchNextPage(query){
   (window.requestIdleCallback||(fn=>setTimeout(fn,600)))(run);
 }
 function prefetchDetail(id){
-  if(!id||state.adminUnlocked||saveDataMode())return;
+  if(!id||saveDataMode())return;
   const hit=detailPrefetchCache.get(id);
   if(hit&&Date.now()-hit.time<DETAIL_PREFETCH_TTL)return;
   const promise=api('/api/property?prefetch=1&id='+encodeURIComponent(id),{},0).catch(()=>null);
@@ -699,9 +743,10 @@ async function load(){
       return;
     }
   }
-  const query=values();
-  const key=listKey(query);
   const useCache=canUseListCache();
+  const query=values();
+  state.forceFreshNextLoad=false;
+  const key=listKey(query);
   const cached=useCache?readListCache(key):null;
   const grid=$('grid');
   if(cached){
@@ -719,9 +764,28 @@ async function load(){
   const controller=new AbortController();
   listController=controller;
   try{
-    const data=await api('/api/properties?'+params(query),{signal:controller.signal});
+    let data=null;
+    if(!state.adminUnlocked&&!state.viewArchived&&!query.fresh&&window.__flBootProps){
+      const cleanCopy={...query};
+      delete cleanCopy._t;
+      delete cleanCopy.fresh;
+      const qs=params(cleanCopy).toString();
+      if(qs==='page=1&pageSize=24'||qs==='sortBy=newest&page=1&pageSize=24'){
+        const bootPromise=window.__flBootProps;
+        window.__flBootProps=null;
+        const bootData=await bootPromise;
+        if(bootData&&bootData.ok!==false&&Array.isArray(bootData.rows)){
+          data=bootData;
+        }
+      }else{
+        window.__flBootProps=null;
+      }
+    }
+    if(!data){
+      data=await api('/api/properties?'+params(query),{signal:controller.signal});
+    }
     if(requestId!==state.requestId)return;
-    if(useCache)writeListCache(key,data);
+    writeListCache(key,data);
     if(!cached||JSON.stringify(cached.data)!==JSON.stringify(data))applyListData(data);
     prefetchNextPage(query);
   }catch(error){
@@ -1601,7 +1665,7 @@ async function saveProperty(event,propertyId){
   payload.is_featured=Boolean(form.querySelector('[name="is_featured"]')?.checked);
   payload.is_rented=Boolean(form.querySelector('[name="is_rented"]')?.checked);
   button.disabled=true;button.textContent='Đang lưu…';status.className='admin-status';status.textContent='';
-  try{const result=await api('/api/admin-property',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});status.className='admin-status success-text';status.textContent=result.message||'Đã cập nhật hồ sơ.';await load();setTimeout(()=>openDetail(propertyId),350)}
+  try{const result=await api('/api/admin-property',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});status.className='admin-status success-text';status.textContent=result.message||'Đã cập nhật hồ sơ.';invalidateClientDataCache({forceServerFresh:true});await load();setTimeout(()=>openDetail(propertyId),350)}
   catch(error){status.className='admin-status error-text';status.textContent=error.message;button.disabled=false;button.textContent='Lưu thay đổi'}
 }
 function imageElement(file){return new Promise((resolve,reject)=>{const url=URL.createObjectURL(file),img=new Image();img.onload=()=>{URL.revokeObjectURL(url);resolve(img)};img.onerror=()=>{URL.revokeObjectURL(url);reject(new Error('Không đọc được hình ảnh'))};img.src=url})}
@@ -1624,6 +1688,7 @@ async function uploadImages(event,propertyId){
     }
     if(status){status.className='admin-status success-text';status.textContent=`Đã thêm ${files.length} hình ảnh.`}
     showToast(`✅ Đã thêm ${files.length} hình ảnh thành công!`);
+    invalidateClientDataCache({forceServerFresh:true});
     await load();
     setTimeout(()=>openDetail(propertyId),350);
   }catch(error){
@@ -1634,7 +1699,7 @@ async function uploadImages(event,propertyId){
 }
 async function deleteImage(propertyId,position){
   if(!confirm('Xóa ảnh này khỏi hồ sơ? Ảnh sẽ không còn hiển thị trên web.'))return;
-  try{await api('/api/admin-image',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({propertyId,position})});await load();await openDetail(propertyId)}catch(error){alert(error.message)}
+  try{await api('/api/admin-image',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({propertyId,position})});invalidateClientDataCache({forceServerFresh:true});await load();await openDetail(propertyId)}catch(error){alert(error.message)}
 }
 async function setPropertyArchived(propertyId,archived){
   const question=archived?'Ẩn hồ sơ này khỏi kho web? Bạn vẫn có thể khôi phục sau.':'Khôi phục hồ sơ này lên kho web?';if(!confirm(question))return;
@@ -1646,9 +1711,11 @@ async function setPropertyArchived(propertyId,archived){
   showToast(archived?'✅ Đã ẩn hồ sơ khỏi web!':'✅ Đã khôi phục hồ sơ lên web!');
   try{
     await api('/api/admin-archive',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({propertyId,archived})});
+    invalidateClientDataCache({forceServerFresh:true});
     await load();
   }catch(error){
     alert('Lỗi: '+error.message);
+    invalidateClientDataCache({forceServerFresh:true});
     await load();
   }
 }
@@ -1664,9 +1731,11 @@ async function deletePropertyPermanent(propertyId){
   try{
     const result=await api('/api/admin-archive',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({propertyId})});
     showToast(result.message||'✅ Đã xóa vĩnh viễn!');
+    invalidateClientDataCache({forceServerFresh:true});
     await load();
   }catch(error){
     alert('Lỗi: '+error.message);
+    invalidateClientDataCache({forceServerFresh:true});
     await load();
   }
 }
@@ -1721,6 +1790,7 @@ function setAdminState(unlocked, role = null, options = {}){
   }
   if (!options.uiOnly) {
     const roleChanged = prevRole !== state.authRole;
+    if (roleChanged) detailPrefetchCache.clear();
     if((roleChanged || options.forceDetailRefresh) && state.currentPropertyId && $('detail')?.open){
       openDetail(state.currentPropertyId);
     }
@@ -1799,9 +1869,11 @@ if(bulkArchiveBtn){
         })
       });
       showToast(result.message||'Thao tác thành công!');
+      invalidateClientDataCache({forceServerFresh:true});
       await load();
     }catch(error){
       showToast('❌ Lỗi: '+error.message,4000);
+      invalidateClientDataCache({forceServerFresh:true});
       await load();
     }
   };
@@ -1827,9 +1899,11 @@ if(bulkHardDeleteBtn){
         body:JSON.stringify({propertyIds:selectedArray})
       });
       showToast(result.message||'✅ Đã xóa vĩnh viễn!');
+      invalidateClientDataCache({forceServerFresh:true});
       await load();
     }catch(error){
       alert('Lỗi: '+error.message);
+      invalidateClientDataCache({forceServerFresh:true});
       await load();
     }
   };
