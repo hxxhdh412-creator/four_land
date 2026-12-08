@@ -2601,6 +2601,11 @@ const fbState = {
   userManuallyPickedGroups: false,
   poolCounts: { all: 0, rent: 0, sale: 0 },
   groups: [],
+  allPoolGroups: [],
+  groupPoolLoadedAt: 0,
+  groupPoolInFlight: null,
+  draftCache: new Map(),
+  aiPolishSeq: 0,
   groupApprovals: {},
   selectedGroups: new Map()
 };
@@ -2779,9 +2784,48 @@ function renderCmsGroupActors() {
       fbState.selectedAccountId = accId || fbState.selectedAccountId;
       fbState.selectedActAs = actAs;
       renderCmsGroupActors();
-      loadCmsRevidGroups(fbState.selectedAccountId, false);
+      if (fbState.allPoolGroups.length > 0) {
+        applyCmsLocalActorSelection();
+      } else {
+        loadCmsRevidGroups(fbState.selectedAccountId, false);
+      }
     });
   });
+}
+
+function applyCmsLocalActorSelection() {
+  const keySet = fbState.selectedActorKeys;
+  const actorNameMap = new Map((fbState.groupActors || []).map(a => [String(a.key), a.name]));
+  const nextGroups = [];
+  for (const g of fbState.allPoolGroups || []) {
+    const aKeys = Array.isArray(g.actorKeys) ? g.actorKeys.filter(k => keySet.has(String(k))) : [];
+    if (!aKeys.length) continue;
+    const aNames = aKeys.map(k => actorNameMap.get(String(k)) || '').filter(Boolean);
+    nextGroups.push({
+      ...g,
+      actorKeys: aKeys,
+      actorNames: aNames.length ? aNames : (g.actorNames || []),
+      memberCount: aKeys.length
+    });
+  }
+  fbState.groups = nextGroups;
+
+  if (fbState.propertyId && fbState.intentSyncedPropId !== fbState.propertyId) {
+    fbState.intentSyncedPropId = fbState.propertyId;
+    fbState.groupIntentFilter = fbState.listingType === 'sale' ? 'sale' : 'rent';
+    fbState.userManuallyPickedGroups = false;
+  }
+
+  const validIds = new Set(nextGroups.map(g => String(g.id)));
+  for (const gid of Array.from(fbState.selectedGroups.keys())) {
+    if (!validIds.has(gid)) fbState.selectedGroups.delete(gid);
+  }
+  if ((fbState.selectedGroups.size === 0 || !fbState.userManuallyPickedGroups) && nextGroups.length > 0) {
+    autoPickCmsGroupsByIntent();
+  }
+  updateCmsIntentTabsUI();
+  renderCmsRevidGroupsList();
+  updatePreviewFromChannels();
 }
 
 function populateCmsActAsOptions(account) {
@@ -2801,8 +2845,36 @@ async function initCmsRevidGroupEngine(forceGroups = false) {
   const statusEl = byId('cmsFbGroupEngineStatus');
   const accSel = byId('cmsFbGroupAccountSelect');
   const dashLink = byId('cmsFbGroupDashboardLink');
-  const candidates = await resolveCmsRevidCandidates();
+  const mode = byId('cmsFbGroupNodeSelect')?.value || fbState.nodeMode || 'auto';
+  fbState.nodeMode = mode;
 
+  if (dashLink) dashLink.href = fbState.posterNode?.tunnelUrl || fbState.activeEngineUrl || DEFAULT_CMS_SERVER50_TUNNEL_URL;
+
+  if (mode !== 'local') {
+    if (!forceGroups && fbState.allPoolGroups.length > 0 && fbState.groupActors.length > 0 && (Date.now() - fbState.groupPoolLoadedAt < 90000)) {
+      fbState.engineOnline = true;
+      if (dot) dot.className = 'cms-fb-status-dot online';
+      if (statusBadge) statusBadge.className = 'cms-fb-status-dot online';
+      if (statusEl) statusEl.innerHTML = `<b>Máy chủ 50 · 24/7</b> · ${fbState.groupActors.filter(a => !a.sessionExpired && (a.groupCount || 0) > 0).length} kênh sẵn sàng`;
+      renderCmsGroupActors();
+      applyCmsLocalActorSelection();
+      updatePublishButtonState();
+      return;
+    }
+    try {
+      await loadCmsRevidGroups('', forceGroups);
+      if (fbState.groupActors.length > 0) {
+        fbState.engineOnline = true;
+        if (dot) dot.className = 'cms-fb-status-dot online';
+        if (statusBadge) statusBadge.className = 'cms-fb-status-dot online';
+        if (statusEl) statusEl.innerHTML = `<b>Máy chủ 50 · 24/7</b> · ${fbState.groupActors.filter(a => !a.sessionExpired && (a.groupCount || 0) > 0).length} kênh sẵn sàng`;
+        updatePublishButtonState();
+        return;
+      }
+    } catch (_) {}
+  }
+
+  const candidates = await resolveCmsRevidCandidates();
   let connectedSt = null;
   for (const cand of candidates) {
     try {
@@ -2813,8 +2885,6 @@ async function initCmsRevidGroupEngine(forceGroups = false) {
       break;
     } catch (_) {}
   }
-
-  if (dashLink) dashLink.href = fbState.activeEngineUrl || DEFAULT_CMS_SERVER50_TUNNEL_URL;
 
   if (connectedSt) {
     fbState.engineOnline = true;
@@ -2836,104 +2906,119 @@ async function initCmsRevidGroupEngine(forceGroups = false) {
     }
     await loadCmsRevidGroups(fbState.selectedAccountId, forceGroups);
   } else {
-    try {
-      await loadCmsRevidGroups('', forceGroups);
-      if (fbState.groupActors.length > 0) {
-        fbState.engineOnline = true;
-        if (dot) dot.className = 'cms-fb-status-dot online';
-        if (statusBadge) statusBadge.className = 'cms-fb-status-dot online';
-        if (statusEl) statusEl.innerHTML = `<b>Máy chủ 50 · 24/7</b> · Đã kết nối kho nhóm đa kênh`;
-      } else {
-        throw new Error('offline');
-      }
-    } catch (_) {
-      fbState.engineOnline = false;
-      if (dot) dot.className = 'cms-fb-status-dot offline';
-      if (statusBadge) statusBadge.className = 'cms-fb-status-dot offline';
-      if (statusEl) statusEl.innerHTML = `Chưa kết nối được Máy chủ 50 (8889) hoặc Local (8788)`;
-    }
+    fbState.engineOnline = false;
+    if (dot) dot.className = 'cms-fb-status-dot offline';
+    if (statusBadge) statusBadge.className = 'cms-fb-status-dot offline';
+    if (statusEl) statusEl.innerHTML = `Chưa kết nối được Máy chủ 50 (8889) hoặc Local (8788)`;
   }
   updatePublishButtonState();
 }
 
 async function loadCmsRevidGroups(_accountId, fresh = false) {
   const box = byId('cmsFbGroupListBox');
-  if (!box) return;
-  box.innerHTML = `<div style="grid-column:1/-1;padding:12px;text-align:center;font-size:12px;color:#64748b;">Đang gộp kho nhóm từ các kênh đã chọn…</div>`;
-  try {
-    const reqKeys = Array.from(fbState.selectedActorKeys);
-    const fetchCmsGroupPool = async (keys, isFresh) => {
-      if (fbState.nodeMode === 'local') {
-        return cmsRevidApi('POST', '/api/fourland/group-pool', { actorKeys: keys, fresh: isFresh });
-      }
-      try {
-        const rawProxy = await fetch('/api/admin/v1/facebook/publish', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(cmsState.token ? { Authorization: `Bearer ${cmsState.token}` } : {})
-          },
-          body: JSON.stringify({ action: 'group-pool', actorKeys: keys, fresh: isFresh })
-        });
-        const pJson = await rawProxy.json().catch(() => ({}));
-        if (pJson?.data && Array.isArray(pJson.data.actors)) return pJson.data;
-      } catch (_) {}
-      return cmsRevidApi('POST', '/api/fourland/group-pool', { actorKeys: keys, fresh: isFresh });
-    };
-    let pool = await fetchCmsGroupPool(reqKeys, fresh);
-
-    if (pool && Array.isArray(pool.actors)) {
-      fbState.groupActors = pool.actors;
-      const expiredKeySet = new Set(pool.actors.filter(a => a.sessionExpired || (a.groupCount || 0) <= 0).map(a => a.key));
-      for (const k of Array.from(fbState.selectedActorKeys)) {
-        if (expiredKeySet.has(k)) fbState.selectedActorKeys.delete(k);
-      }
-      if (fbState.selectedActorKeys.size === 0 && pool.actors.length > 0) {
-        const profileActors = pool.actors.filter(a => a.type === 'profile' && !a.sessionExpired && (a.groupCount || 0) > 0);
-        const anyActors = pool.actors.filter(a => !a.sessionExpired && (a.groupCount || 0) > 0);
-        const initKeys = profileActors.length > 0
-          ? profileActors.map(a => a.key)
-          : (anyActors.length > 0 ? [anyActors[0].key] : [pool.actors[0].key]);
-        initKeys.forEach(k => fbState.selectedActorKeys.add(k));
-        const curSel = Array.isArray(pool.selectedActorKeys) ? pool.selectedActorKeys : [];
-        if (initKeys.length !== curSel.length || initKeys.some(k => !curSel.includes(k))) {
-          pool = (await fetchCmsGroupPool(initKeys, false).catch(() => null)) || pool;
-        }
-      }
-
-      const firstKey = Array.from(fbState.selectedActorKeys)[0] || '';
-      const [firstAccId, firstActAs = ''] = firstKey.split('::');
-      if (firstAccId) fbState.selectedAccountId = firstAccId;
-      fbState.selectedActAs = firstActAs;
-      renderCmsGroupActors();
-
-      fbState.groups = Array.isArray(pool.groups) ? pool.groups : [];
-      fbState.poolCounts = pool.counts || { all: fbState.groups.length, rent: 0, sale: 0 };
-
-      if (fbState.propertyId && fbState.intentSyncedPropId !== fbState.propertyId) {
-        fbState.intentSyncedPropId = fbState.propertyId;
-        fbState.groupIntentFilter = fbState.listingType === 'sale' ? 'sale' : 'rent';
-        fbState.userManuallyPickedGroups = false;
-      }
-
-      const validIds = new Set(fbState.groups.map(g => String(g.id)));
-      for (const gid of Array.from(fbState.selectedGroups.keys())) {
-        if (!validIds.has(gid)) fbState.selectedGroups.delete(gid);
-      }
-
-      if ((fbState.selectedGroups.size === 0 || !fbState.userManuallyPickedGroups) && fbState.groups.length > 0) {
-        autoPickCmsGroupsByIntent();
-      }
-
-      updateCmsIntentTabsUI();
-      renderCmsRevidGroupsList();
-      updatePreviewFromChannels();
-      return;
-    }
-    throw new Error('Không đọc được dữ liệu nhóm từ Máy 50');
-  } catch (err) {
-    box.innerHTML = `<div style="grid-column:1/-1;padding:12px;text-align:center;font-size:12px;color:#dc2626;">Lỗi: ${escapeHtml(err.message)}</div>`;
+  if (!fresh && fbState.allPoolGroups.length > 0 && fbState.groupActors.length > 0 && (Date.now() - fbState.groupPoolLoadedAt < 90000)) {
+    renderCmsGroupActors();
+    applyCmsLocalActorSelection();
+    return;
   }
+  if (!fresh && fbState.groupPoolInFlight) {
+    return fbState.groupPoolInFlight;
+  }
+  if (box && !fbState.groups.length) {
+    box.innerHTML = `<div style="grid-column:1/-1;padding:12px;text-align:center;font-size:12px;color:#64748b;">Đang tải nhanh kho nhóm đa kênh…</div>`;
+  }
+  const runner = (async () => {
+    try {
+      const reqKeys = Array.from(fbState.selectedActorKeys);
+      const fetchCmsGroupPool = async (keys, isFresh) => {
+        if (fbState.nodeMode === 'local') {
+          return cmsRevidApi('POST', '/api/fourland/group-pool', { actorKeys: keys, fresh: isFresh });
+        }
+        try {
+          const authTok = cmsState.accessToken || cmsState.token || '';
+          const rawProxy = await fetch('/api/admin/v1/facebook/publish', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(authTok ? { Authorization: `Bearer ${authTok}` } : {})
+            },
+            body: JSON.stringify({ action: 'group-pool', actorKeys: keys, fresh: isFresh })
+          });
+          const pJson = await rawProxy.json().catch(() => ({}));
+          if (pJson?.data && Array.isArray(pJson.data.actors)) return pJson.data;
+        } catch (_) {}
+        return cmsRevidApi('POST', '/api/fourland/group-pool', { actorKeys: keys, fresh: isFresh });
+      };
+      let pool = await fetchCmsGroupPool(reqKeys, fresh);
+
+      if (pool && Array.isArray(pool.actors)) {
+        fbState.groupActors = pool.actors;
+        fbState.engineOnline = true;
+        const expiredKeySet = new Set(pool.actors.filter(a => a.sessionExpired || (a.groupCount || 0) <= 0).map(a => a.key));
+        for (const k of Array.from(fbState.selectedActorKeys)) {
+          if (expiredKeySet.has(k)) fbState.selectedActorKeys.delete(k);
+        }
+        if (fbState.selectedActorKeys.size === 0 && pool.actors.length > 0) {
+          const profileActors = pool.actors.filter(a => a.type === 'profile' && !a.sessionExpired && (a.groupCount || 0) > 0);
+          const anyActors = pool.actors.filter(a => !a.sessionExpired && (a.groupCount || 0) > 0);
+          const initKeys = profileActors.length > 0
+            ? profileActors.map(a => a.key)
+            : (anyActors.length > 0 ? [anyActors[0].key] : [pool.actors[0].key]);
+          initKeys.forEach(k => fbState.selectedActorKeys.add(k));
+          if (!Array.isArray(pool.allGroups) || !pool.allGroups.length) {
+            const curSel = Array.isArray(pool.selectedActorKeys) ? pool.selectedActorKeys : [];
+            if (initKeys.length !== curSel.length || initKeys.some(k => !curSel.includes(k))) {
+              pool = (await fetchCmsGroupPool(initKeys, false).catch(() => null)) || pool;
+            }
+          }
+        }
+
+        const firstKey = Array.from(fbState.selectedActorKeys)[0] || '';
+        const [firstAccId, firstActAs = ''] = firstKey.split('::');
+        if (firstAccId) fbState.selectedAccountId = firstAccId;
+        fbState.selectedActAs = firstActAs;
+
+        if (Array.isArray(pool.allGroups) && pool.allGroups.length > 0) {
+          fbState.allPoolGroups = pool.allGroups;
+          fbState.groupPoolLoadedAt = Date.now();
+          renderCmsGroupActors();
+          applyCmsLocalActorSelection();
+          return;
+        }
+
+        renderCmsGroupActors();
+        fbState.groups = Array.isArray(pool.groups) ? pool.groups : [];
+        fbState.poolCounts = pool.counts || { all: fbState.groups.length, rent: 0, sale: 0 };
+
+        if (fbState.propertyId && fbState.intentSyncedPropId !== fbState.propertyId) {
+          fbState.intentSyncedPropId = fbState.propertyId;
+          fbState.groupIntentFilter = fbState.listingType === 'sale' ? 'sale' : 'rent';
+          fbState.userManuallyPickedGroups = false;
+        }
+
+        const validIds = new Set(fbState.groups.map(g => String(g.id)));
+        for (const gid of Array.from(fbState.selectedGroups.keys())) {
+          if (!validIds.has(gid)) fbState.selectedGroups.delete(gid);
+        }
+
+        if ((fbState.selectedGroups.size === 0 || !fbState.userManuallyPickedGroups) && fbState.groups.length > 0) {
+          autoPickCmsGroupsByIntent();
+        }
+
+        updateCmsIntentTabsUI();
+        renderCmsRevidGroupsList();
+        updatePreviewFromChannels();
+        return;
+      }
+      throw new Error('Không đọc được dữ liệu nhóm từ Máy 50');
+    } catch (err) {
+      if (box) box.innerHTML = `<div style="grid-column:1/-1;padding:12px;text-align:center;font-size:12px;color:#dc2626;">Lỗi: ${escapeHtml(err.message)}</div>`;
+    } finally {
+      fbState.groupPoolInFlight = null;
+    }
+  })();
+  if (!fresh) fbState.groupPoolInFlight = runner;
+  return runner;
 }
 
 function renderCmsRevidGroupsList() {
@@ -2967,21 +3052,27 @@ function renderCmsRevidGroupsList() {
       : approval === 'instant' ? '<span class="social-group-tag">đăng ngay</span>' : '';
     return `<label class="social-group-item ${isChecked ? 'checked' : ''}" data-gid="${escapeHtml(gid)}" title="${escapeHtml(actorHint ? `${g.name} · ${actorHint}` : g.name)}">
       <input type="checkbox" value="${escapeHtml(gid)}" ${isChecked ? 'checked' : ''}>
+      ${g.picture ? `<img src="${escapeHtml(g.picture)}" alt="" width="20" height="20" loading="lazy" decoding="async" fetchpriority="low" referrerpolicy="no-referrer" onerror="this.style.display='none'">` : ''}
       <span class="social-group-name">${escapeHtml(g.name)}</span>${sharedBadge}${badge}
     </label>`;
   }).join('');
-  box.querySelectorAll('label[data-gid]').forEach(row => {
-    const cb = row.querySelector('input[type="checkbox"]');
-    cb.onchange = () => {
-      fbState.userManuallyPickedGroups = true;
-      const gid = row.dataset.gid;
-      const gObj = (fbState.groups || []).find(x => String(x.id) === gid);
-      if (cb.checked && gObj) fbState.selectedGroups.set(gid, { id: gObj.id, name: gObj.name });
-      else fbState.selectedGroups.delete(gid);
-      renderCmsRevidGroupsList();
-      updatePublishButtonState();
-    };
-  });
+  box.onchange = (e) => {
+    const cb = e.target;
+    if (!cb || cb.type !== 'checkbox') return;
+    const row = cb.closest('label[data-gid]');
+    if (!row) return;
+    fbState.userManuallyPickedGroups = true;
+    const gid = row.dataset.gid;
+    const gObj = (fbState.groups || []).find(x => String(x.id) === gid);
+    if (cb.checked && gObj) fbState.selectedGroups.set(gid, { id: gObj.id, name: gObj.name });
+    else fbState.selectedGroups.delete(gid);
+    row.classList.toggle('checked', cb.checked);
+    const liveCountEl = byId('cmsFbGroupPickedCount');
+    if (liveCountEl) liveCountEl.textContent = String(fbState.selectedGroups.size);
+    updateCmsGroupRotationEta();
+    updatePublishButtonState();
+    updatePreviewFromChannels();
+  };
   updateCmsGroupRotationEta();
 }
 
@@ -3506,16 +3597,47 @@ function updatePreviewFromChannels() {
   }
 }
 
+function extractInstantCmsImages(propertyId) {
+  const candidates = [
+    cmsState.currentProperty,
+    ...(Array.isArray(cmsState.currentPropertyItems) ? cmsState.currentPropertyItems : [])
+  ].filter(Boolean);
+  const found = candidates.find(p => String(p?.id || p?.property_id) === String(propertyId));
+  if (!found) return [];
+  if (Array.isArray(found.images) && found.images.length) return found.images.filter(Boolean);
+  if (Array.isArray(found.property_images) && found.property_images.length) {
+    return found.property_images.map(i => i?.public_url || i?.url || i).filter(Boolean);
+  }
+  return found.cover_image ? [found.cover_image] : [];
+}
+
 async function openFacebookStudio(propertyId, updateUrl = true) {
+  const prevPropId = fbState.propertyId;
   fbState.propertyId = propertyId;
   const dialog = byId('facebookPostDialog');
   if (!dialog) return;
   if (updateUrl) syncCmsUrlState({ id: propertyId, fb: fbState.mode || 'page' });
 
+  if (prevPropId !== propertyId || !fbState.allImages.length) {
+    const instantImgs = extractInstantCmsImages(propertyId);
+    if (instantImgs.length) {
+      fbState.allImages = instantImgs;
+      fbState.selectedImages = new Set(instantImgs);
+    }
+  }
+  if (byId('cmsFbGroupRotName')) byId('cmsFbGroupRotName').value = `BĐS Fourland · ${propertyId}`;
+
   renderFacebookChannels();
-  byId('fbPublishStatus').textContent = 'Đang chuẩn bị bài viết…';
+  if (fbState.allImages.length) {
+    renderFacebookPhotoGrid();
+    renderFacebookPreviewGallery();
+  }
+  byId('fbPublishStatus').textContent = 'Đang chuẩn bị nhanh bài viết…';
   if (!dialog.open) dialog.showModal();
   setCmsFacebookMode(fbState.mode);
+  if (fbState.mode !== 'group') {
+    loadCmsRevidGroups('', false).catch(() => {});
+  }
   refreshCmsQueueBadge();
   await loadFacebookDraft(propertyId, fbState.tone);
 }
@@ -3526,19 +3648,82 @@ function closeFacebookStudio() {
   syncCmsUrlState({ fb: null });
 }
 
-async function loadFacebookDraft(propertyId, tone = 'hot', _pageId = null, regenerate = false) {
-  fbState.tone = tone;
+function applyCmsDraftPayload(propertyId, tone, data) {
+  if (data.posterNode && typeof data.posterNode === 'object') {
+    fbState.posterNode = { ...fbState.posterNode, ...data.posterNode };
+  }
+  fbState.content = data.content || '';
+  fbState.fullContent = data.content || '';
+  fbState.listingType = data.listingType || (/thuê|triệu\/tháng/i.test(data.content || '') ? 'rent' : 'sale');
+  if (fbState.groups.length > 0 && fbState.intentSyncedPropId !== propertyId) {
+    fbState.intentSyncedPropId = propertyId;
+    fbState.groupIntentFilter = fbState.listingType === 'sale' ? 'sale' : 'rent';
+    fbState.userManuallyPickedGroups = false;
+    autoPickCmsGroupsByIntent();
+    if (fbState.mode === 'group') renderCmsRevidGroupsList();
+  }
+  fbState.threadsContent = data.threadsContent || condenseCmsThreadsText(data.content || '', 465);
+  fbState.isThreadsEditorActive = false;
+  fbState.variants = Array.isArray(data.variants) && data.variants.length >= 4
+    ? data.variants.slice(0, 4)
+    : [data.content || '', data.content || '', data.content || '', data.content || ''];
+  fbState.activeVariantIdx = 0;
+  if (Array.isArray(data.images)) {
+    fbState.allImages = data.images;
+    fbState.selectedImages = new Set(fbState.allImages);
+  }
+  fbState.pageName = data.pageName || 'FourLand';
+  fbState.pages = data.pages || fbState.pages;
+  if (byId('cmsFbGroupRotName') && !byId('cmsFbGroupRotName').value.trim()) {
+    byId('cmsFbGroupRotName').value = `BĐS Fourland · ${propertyId}`;
+  }
+
+  renderFacebookChannels();
 
   const contentInput = byId('fbPostContent');
   const previewText = byId('fbPreviewText');
-  const waitText = regenerate ? 'AI đang viết phiên bản mới… (khoảng 15–30 giây)' : 'Đang sinh nội dung bài viết với AI… (khoảng 15–30 giây, lần sau mở lại sẽ có ngay)';
-  contentInput.value = waitText;
-  previewText.textContent = waitText;
+  const activeText = fbState.mode === 'group'
+    ? (fbState.variants[fbState.activeVariantIdx] || data.content)
+    : fbState.content;
+  contentInput.value = activeText;
+  previewText.textContent = fbState.mode === 'group'
+    ? resolveCmsSpintaxPreview(activeText)
+    : activeText;
+  syncCmsThreadsEditorState();
+  document.querySelectorAll('[data-cms-fb-var]').forEach(tab => {
+    tab.classList.toggle('active', Number(tab.dataset.cmsFbVar) === fbState.activeVariantIdx);
+  });
 
-  // Highlight active tone chip
+  renderFacebookPhotoGrid();
+  renderFacebookPreviewGallery();
+
+  byId('fbPublishStatus').textContent = data.aiPending && fbState.mode === 'page'
+    ? '✨ Sẵn sàng đăng ngay · AI đang trau chuốt câu chữ…'
+    : '';
+}
+
+async function loadFacebookDraft(propertyId, tone = 'hot', _pageId = null, regenerate = false) {
+  fbState.tone = tone;
+  const polishToken = ++fbState.aiPolishSeq;
+  const includeLink = byId('fbIncludeLink')?.checked !== false;
+  const cacheKey = `${propertyId}|${tone}|${includeLink ? '1' : '0'}`;
+
+  const contentInput = byId('fbPostContent');
+  const previewText = byId('fbPreviewText');
+
   document.querySelectorAll('[data-fb-tone]').forEach(chip => {
     chip.classList.toggle('active', chip.dataset.fbTone === tone);
   });
+
+  if (!regenerate && fbState.draftCache.has(cacheKey)) {
+    const cachedData = fbState.draftCache.get(cacheKey);
+    applyCmsDraftPayload(propertyId, tone, cachedData);
+    if (!cachedData.aiPending) return;
+  } else {
+    const waitText = regenerate ? 'AI đang viết phiên bản mới…' : 'Đang tải nhanh nội dung bài viết…';
+    contentInput.value = waitText;
+    previewText.textContent = waitText;
+  }
 
   try {
     const selectedPid = Array.from(fbState.selectedPageIds)[0] || '106656702112510';
@@ -3548,58 +3733,46 @@ async function loadFacebookDraft(propertyId, tone = 'hot', _pageId = null, regen
         propertyId,
         tone,
         pageId: selectedPid,
-        includeLink: byId('fbIncludeLink')?.checked !== false,
-        regenerate
+        includeLink,
+        regenerate,
+        fast: !regenerate
       }
     });
 
-    const data = result.data;
-    if (data.posterNode && typeof data.posterNode === 'object') {
-      fbState.posterNode = { ...fbState.posterNode, ...data.posterNode };
+    const data = result.data || {};
+    fbState.draftCache.set(cacheKey, data);
+    if (fbState.propertyId !== propertyId || fbState.tone !== tone) return;
+    applyCmsDraftPayload(propertyId, tone, data);
+
+    if (!regenerate && data.aiPending) {
+      const fastSnapshot = data.content || '';
+      cmsApi('/api/admin/v1/facebook/draft', {
+        method: 'POST',
+        body: {
+          propertyId,
+          tone,
+          pageId: selectedPid,
+          includeLink,
+          aiOnly: true
+        }
+      }).then(aiRes => {
+        const aiData = aiRes?.data;
+        if (!aiData?.content) return;
+        const upgraded = { ...data, content: aiData.content, threadsContent: aiData.threadsContent || data.threadsContent, generator: aiData.generator, aiPending: false };
+        fbState.draftCache.set(cacheKey, upgraded);
+        if (polishToken !== fbState.aiPolishSeq || fbState.propertyId !== propertyId || fbState.tone !== tone) return;
+        fbState.fullContent = aiData.content;
+        if (aiData.threadsContent) fbState.threadsContent = aiData.threadsContent;
+        const inp = byId('fbPostContent');
+        const prev = byId('fbPreviewText');
+        if (fbState.mode === 'page' && !fbState.isThreadsEditorActive && inp && inp.value === fastSnapshot) {
+          fbState.content = aiData.content;
+          inp.value = aiData.content;
+          if (prev) prev.textContent = aiData.content;
+        }
+        if (byId('fbPublishStatus')) byId('fbPublishStatus').textContent = '';
+      }).catch(() => {});
     }
-    fbState.content = data.content;
-    fbState.fullContent = data.content || '';
-    fbState.listingType = data.listingType || (/thuê|triệu\/tháng/i.test(data.content || '') ? 'rent' : 'sale');
-    if (fbState.mode === 'group' && fbState.groups.length > 0 && fbState.intentSyncedPropId !== propertyId) {
-      fbState.intentSyncedPropId = propertyId;
-      fbState.groupIntentFilter = fbState.listingType === 'sale' ? 'sale' : 'rent';
-      fbState.userManuallyPickedGroups = false;
-      autoPickCmsGroupsByIntent();
-      renderCmsRevidGroupsList();
-    }
-    fbState.threadsContent = data.threadsContent || condenseCmsThreadsText(data.content || '', 465);
-    fbState.isThreadsEditorActive = false;
-    fbState.variants = Array.isArray(data.variants) && data.variants.length >= 4
-      ? data.variants.slice(0, 4)
-      : [data.content || '', data.content || '', data.content || '', data.content || ''];
-    fbState.activeVariantIdx = 0;
-    fbState.allImages = data.images || [];
-    fbState.pageName = data.pageName || 'FourLand';
-    fbState.pages = data.pages || fbState.pages;
-    if (byId('cmsFbGroupRotName') && !byId('cmsFbGroupRotName').value.trim()) {
-      byId('cmsFbGroupRotName').value = `BĐS Fourland · ${propertyId}`;
-    }
-
-    renderFacebookChannels();
-
-    const activeText = fbState.mode === 'group'
-      ? (fbState.variants[fbState.activeVariantIdx] || data.content)
-      : fbState.content;
-    contentInput.value = activeText;
-    previewText.textContent = fbState.mode === 'group'
-      ? resolveCmsSpintaxPreview(activeText)
-      : activeText;
-    syncCmsThreadsEditorState();
-    document.querySelectorAll('[data-cms-fb-var]').forEach(tab => {
-      tab.classList.toggle('active', Number(tab.dataset.cmsFbVar) === fbState.activeVariantIdx);
-    });
-
-    // Default: select ALL images
-    fbState.selectedImages = new Set(fbState.allImages);
-    renderFacebookPhotoGrid();
-    renderFacebookPreviewGallery();
-
-    byId('fbPublishStatus').textContent = '';
   } catch (error) {
     contentInput.value = '';
     previewText.textContent = `Lỗi: ${error.message}`;
@@ -3625,7 +3798,7 @@ function renderFacebookPhotoGrid() {
     const isSelected = fbState.selectedImages.has(url);
     box.className = `cms-fb-photo-item ${isSelected ? 'selected' : ''}`;
     box.innerHTML = `
-      <img src="${escapeHtml(driveImage(url))}" alt="Ảnh ${index + 1}" onerror="this.src='/assets/brand/fourland-logo.png'">
+      <img src="${escapeHtml(driveImage(url))}" alt="Ảnh ${index + 1}" decoding="async" ${index >= 4 ? 'loading="lazy" fetchpriority="low"' : ''} onerror="this.src='/assets/brand/fourland-logo.png'">
       <span class="cms-fb-photo-check">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg>
       </span>
@@ -4026,7 +4199,11 @@ if (byId('btnCmsFbGroupActorSelectAll')) {
       fbState.selectedActorKeys.add(pool[0].key);
     }
     renderCmsGroupActors();
-    loadCmsRevidGroups(fbState.selectedAccountId, false);
+    if (fbState.allPoolGroups.length > 0) {
+      applyCmsLocalActorSelection();
+    } else {
+      loadCmsRevidGroups(fbState.selectedAccountId, false);
+    }
   });
 }
 document.querySelectorAll('[data-cms-fb-grp-intent]').forEach(btn => {
@@ -4041,7 +4218,11 @@ document.querySelectorAll('[data-cms-fb-grp-intent]').forEach(btn => {
   });
 });
 if (byId('cmsFbGroupSearchInput')) {
-  byId('cmsFbGroupSearchInput').addEventListener('input', renderCmsRevidGroupsList);
+  let cmsGrpSearchTimer = null;
+  byId('cmsFbGroupSearchInput').addEventListener('input', () => {
+    clearTimeout(cmsGrpSearchTimer);
+    cmsGrpSearchTimer = setTimeout(renderCmsRevidGroupsList, 100);
+  });
 }
 if (byId('btnCmsFbGroupPickAll')) {
   byId('btnCmsFbGroupPickAll').addEventListener('click', () => {

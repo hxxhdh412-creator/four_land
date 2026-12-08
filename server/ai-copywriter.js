@@ -357,7 +357,11 @@ async function writeFacebookCopy(property = {}, options = {}) {
     const key = aiCacheKey(property, tone, user, config);
     const hit = aiCache.get(key);
     if (!options.regenerate && hit && Date.now() - hit.time < AI_CACHE_TTL_MS) {
-      return { content: finalizePost(hit.raw, property, { cta, link }), generator: "ai", provider: config.provider, model: config.model, cached: true };
+      return { content: finalizePost(hit.raw, property, { cta, link }), generator: "ai", provider: config.provider, model: config.model, cached: true, aiPending: false };
+    }
+    if (options.fast && !options.regenerate) {
+      const content = finalizePost(buildRuleBasedBody(facts, tone), property, { cta, link });
+      return { content, generator: "rules", aiPending: true };
     }
     try {
       const raw = await callModel(config, system, user, options.fetchImpl || fetch);

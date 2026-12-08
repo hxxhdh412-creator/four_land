@@ -238,10 +238,12 @@ function dedupePages(rawPages = []) {
 
 let dynamicPagesStore = dedupePages(INITIAL_PAGES);
 let lastSyncTime = 0;
-const SYNC_TTL_MS = 60000; // 1 minute cache
+const SYNC_TTL_MS = 5 * 60 * 1000; // 5 minutes background SWR
+let syncInFlight = null;
 let memoryCachedPages = null;
 let lastPersistentLoadTime = 0;
-const PERSISTENT_CACHE_TTL_MS = 15000;
+const PERSISTENT_CACHE_TTL_MS = 120000; // 2 minutes memory cache
+let appSettingsTableMissing = false;
 
 async function loadPersistentPages() {
   const now = Date.now();
@@ -251,24 +253,7 @@ async function loadPersistentPages() {
 
   try {
     const { supabaseRequest } = require("../api/_supabase");
-    const appRes = await supabaseRequest("app_settings?select=key,value,updated_at&key=eq.facebook_pages_config").catch(() => null);
-    if (appRes && Array.isArray(appRes.data) && appRes.data.length > 0 && appRes.data[0].value) {
-      let pages = null;
-      try {
-        pages = typeof appRes.data[0].value === "string" ? JSON.parse(appRes.data[0].value) : appRes.data[0].value;
-      } catch (_) {}
-      if (Array.isArray(pages) && pages.length > 0) {
-        const cleaned = dedupePages(pages);
-        memoryCachedPages = cleaned;
-        dynamicPagesStore = [...cleaned];
-        lastPersistentLoadTime = now;
-        if (cleaned.length !== pages.length) {
-          savePersistentPages(cleaned).catch(() => {});
-        }
-        return memoryCachedPages;
-      }
-    }
-
+    // 1. Primary guaranteed table: SYSTEM_APP_SETTINGS in properties.data_json (avoids 404 round-trip on missing app_settings)
     const sysRowRes = await supabaseRequest("properties?select=property_id,data_json,updated_at&property_id=eq.SYSTEM_APP_SETTINGS&limit=1").catch(() => null);
     if (sysRowRes && Array.isArray(sysRowRes.data) && sysRowRes.data.length > 0) {
       const data = sysRowRes.data[0].data_json || {};
@@ -281,6 +266,26 @@ async function loadPersistentPages() {
           savePersistentPages(cleaned).catch(() => {});
         }
         return memoryCachedPages;
+      }
+    }
+
+    if (!appSettingsTableMissing) {
+      const appRes = await supabaseRequest("app_settings?select=key,value,updated_at&key=eq.facebook_pages_config").catch((err) => {
+        if (/app_settings/i.test(String(err?.message || ""))) appSettingsTableMissing = true;
+        return null;
+      });
+      if (appRes && Array.isArray(appRes.data) && appRes.data.length > 0 && appRes.data[0].value) {
+        let pages = null;
+        try {
+          pages = typeof appRes.data[0].value === "string" ? JSON.parse(appRes.data[0].value) : appRes.data[0].value;
+        } catch (_) {}
+        if (Array.isArray(pages) && pages.length > 0) {
+          const cleaned = dedupePages(pages);
+          memoryCachedPages = cleaned;
+          dynamicPagesStore = [...cleaned];
+          lastPersistentLoadTime = now;
+          return memoryCachedPages;
+        }
       }
     }
   } catch (_) {}
@@ -304,27 +309,14 @@ async function savePersistentPages(pages) {
     const now = new Date().toISOString();
     let saved = false;
 
-    const appSettingsRes = await supabaseRequest("app_settings", {
-      method: "POST",
-      body: [{
-        key: "facebook_pages_config",
-        value: JSON.stringify(cleaned),
-        updated_at: now
-      }],
-      prefer: "resolution=merge-duplicates"
-    }).catch(() => null);
-
-    if (appSettingsRes) saved = true;
-
-    if (!saved) {
-      const sysRow = await supabaseRequest("properties?select=property_id,data_json&property_id=eq.SYSTEM_APP_SETTINGS&limit=1").catch(() => null);
+    const sysRow = await supabaseRequest("properties?select=property_id,data_json&property_id=eq.SYSTEM_APP_SETTINGS&limit=1").catch(() => null);
+    if (sysRow) {
       const existingData = (sysRow?.data?.[0]?.data_json) || {};
       const nextDataJson = {
         ...existingData,
         facebook_pages_config: cleaned,
         updated_at: now
       };
-
       const sysPayload = {
         property_id: "SYSTEM_APP_SETTINGS",
         address: "Cấu hình hệ thống Fourland",
@@ -333,7 +325,6 @@ async function savePersistentPages(pages) {
         data_json: nextDataJson,
         updated_at: now
       };
-
       await supabaseRequest("properties", {
         method: "POST",
         body: sysPayload,
@@ -346,6 +337,21 @@ async function savePersistentPages(pages) {
             updated_at: now
           }
         });
+      });
+      saved = true;
+    }
+
+    if (!saved && !appSettingsTableMissing) {
+      await supabaseRequest("app_settings", {
+        method: "POST",
+        body: [{
+          key: "facebook_pages_config",
+          value: JSON.stringify(cleaned),
+          updated_at: now
+        }],
+        prefer: "resolution=merge-duplicates"
+      }).catch((err) => {
+        if (/app_settings/i.test(String(err?.message || ""))) appSettingsTableMissing = true;
       });
     }
   } catch (_) {}
@@ -370,30 +376,35 @@ function sanitizePage(page) {
 
 async function fetchServer50Pages({ fetchImpl = fetch } = {}) {
   const candidates = [
-    process.env.FOURLAND_SOCIAL_TUNNEL_URL || "https://fellowship-sizes-surrey-sum.trycloudflare.com",
-    process.env.FOURLAND_SOCIAL_LAN_URL || "http://192.168.1.50:8889"
+    process.env.FOURLAND_SOCIAL_TUNNEL_URL || "https://comparing-assisted-gathered-genre.trycloudflare.com",
+    ...(!process.env.VERCEL ? [process.env.FOURLAND_SOCIAL_LAN_URL || "http://192.168.1.50:8889"] : [])
   ].filter(Boolean);
 
   try {
     const { supabaseRequest } = require("../api/_supabase");
-    const appRes = await supabaseRequest("app_settings?select=key,value&key=eq.facebook_poster_node&limit=1").catch(() => null);
-    const rawApp = appRes?.data?.[0]?.value;
-    if (rawApp) {
-      const parsed = typeof rawApp === "string" ? JSON.parse(rawApp) : rawApp;
-      if (parsed?.tunnelUrl && !candidates.includes(parsed.tunnelUrl)) candidates.unshift(parsed.tunnelUrl);
-    }
     const sysRes = await supabaseRequest("properties?select=property_id,data_json&property_id=eq.SYSTEM_APP_SETTINGS&limit=1").catch(() => null);
     const rawSys = sysRes?.data?.[0]?.data_json?.facebook_poster_node;
     if (rawSys) {
       const parsed = typeof rawSys === "string" ? JSON.parse(rawSys) : rawSys;
       if (parsed?.tunnelUrl && !candidates.includes(parsed.tunnelUrl)) candidates.unshift(parsed.tunnelUrl);
+    } else if (!appSettingsTableMissing) {
+      const appRes = await supabaseRequest("app_settings?select=key,value&key=eq.facebook_poster_node&limit=1").catch((err) => {
+        if (/app_settings/i.test(String(err?.message || ""))) appSettingsTableMissing = true;
+        return null;
+      });
+      const rawApp = appRes?.data?.[0]?.value;
+      if (rawApp) {
+        const parsed = typeof rawApp === "string" ? JSON.parse(rawApp) : rawApp;
+        if (parsed?.tunnelUrl && !candidates.includes(parsed.tunnelUrl)) candidates.unshift(parsed.tunnelUrl);
+      }
     }
   } catch (_) {}
 
   for (const baseUrl of candidates) {
     try {
+      const isPrivateLan = /^http:\/\/(?:192\.168\.|10\.|127\.)/i.test(baseUrl);
       const res = await fetchImpl(`${baseUrl.replace(/\/+$/, "")}/api/accounts`, {
-        signal: AbortSignal.timeout(8000)
+        signal: AbortSignal.timeout(isPrivateLan ? 1500 : 5000)
       });
       if (!res || !res.ok) continue;
       const accounts = await res.json();
@@ -467,28 +478,48 @@ async function fetchServer50Pages({ fetchImpl = fetch } = {}) {
 
 async function getFacebookPages({ forceRefresh = false, fetchImpl = fetch } = {}) {
   await loadPersistentPages();
-  const isNodeTest = Array.isArray(process.execArgv) && process.execArgv.includes("--test");
-  const shouldSync = forceRefresh || (!isNodeTest && (Date.now() - lastSyncTime > SYNC_TTL_MS));
-  if (shouldSync) {
-    await fetchServer50Pages({ fetchImpl });
-  }
-  for (const initPg of INITIAL_PAGES) {
-    const pid = String(initPg.pageId);
-    const norm = normalizePageNameKey(initPg.name);
-    const exists = dynamicPagesStore.some(
-      (p) =>
-        String(p.pageId) === pid ||
-        String(p.id) === pid ||
-        String(p.server50PageId || "") === String(initPg.server50PageId || "") ||
-        normalizePageNameKey(p.name) === norm
-    );
-    if (!exists) {
-      dynamicPagesStore.push({ ...initPg, isDefault: false });
+  const isNodeTest =
+    (Array.isArray(process.execArgv) && process.execArgv.some((a) => String(a).startsWith("--test"))) ||
+    Boolean(process.env.NODE_TEST_CONTEXT);
+  const ensureInitialMerged = () => {
+    for (const initPg of INITIAL_PAGES) {
+      const pid = String(initPg.pageId);
+      const norm = normalizePageNameKey(initPg.name);
+      const exists = dynamicPagesStore.some(
+        (p) =>
+          String(p.pageId) === pid ||
+          String(p.id) === pid ||
+          String(p.server50PageId || "") === String(initPg.server50PageId || "") ||
+          normalizePageNameKey(p.name) === norm
+      );
+      if (!exists) {
+        dynamicPagesStore.push({ ...initPg, isDefault: false });
+      }
     }
-  }
-  dynamicPagesStore = dedupePages(dynamicPagesStore);
-  if (shouldSync) {
+    dynamicPagesStore = dedupePages(dynamicPagesStore);
+  };
+
+  if (forceRefresh) {
+    await fetchServer50Pages({ fetchImpl });
+    ensureInitialMerged();
     await savePersistentPages(dynamicPagesStore);
+    return dynamicPagesStore.map(sanitizePage);
+  }
+
+  ensureInitialMerged();
+  if (!isNodeTest && (Date.now() - lastSyncTime > SYNC_TTL_MS) && !syncInFlight) {
+    lastSyncTime = Date.now();
+    syncInFlight = (async () => {
+      try {
+        const r = await fetchServer50Pages({ fetchImpl });
+        if (r?.syncedFrom) {
+          ensureInitialMerged();
+          await savePersistentPages(dynamicPagesStore);
+        }
+      } finally {
+        syncInFlight = null;
+      }
+    })().catch(() => {});
   }
   return dynamicPagesStore.map(sanitizePage);
 }

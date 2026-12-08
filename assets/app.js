@@ -2199,6 +2199,11 @@ const fbPortalState = {
   userManuallyPickedGroups: false,
   poolCounts: { all: 0, rent: 0, sale: 0 },
   groups: [],
+  allPoolGroups: [],
+  groupPoolLoadedAt: 0,
+  groupPoolInFlight: null,
+  draftCache: new Map(),
+  aiPolishSeq: 0,
   groupApprovals: {},
   selectedGroups: new Map()
 };
@@ -2511,9 +2516,48 @@ function renderPortalGroupActors() {
       fbPortalState.selectedAccountId = accId || fbPortalState.selectedAccountId;
       fbPortalState.selectedActAs = actAs;
       renderPortalGroupActors();
-      loadRevidAccountGroups(fbPortalState.selectedAccountId, false);
+      if (fbPortalState.allPoolGroups.length > 0) {
+        applyPortalLocalActorSelection();
+      } else {
+        loadRevidAccountGroups(fbPortalState.selectedAccountId, false);
+      }
     };
   });
+}
+
+function applyPortalLocalActorSelection() {
+  const keySet = fbPortalState.selectedActorKeys;
+  const actorNameMap = new Map((fbPortalState.groupActors || []).map(a => [String(a.key), a.name]));
+  const nextGroups = [];
+  for (const g of fbPortalState.allPoolGroups || []) {
+    const aKeys = Array.isArray(g.actorKeys) ? g.actorKeys.filter(k => keySet.has(String(k))) : [];
+    if (!aKeys.length) continue;
+    const aNames = aKeys.map(k => actorNameMap.get(String(k)) || '').filter(Boolean);
+    nextGroups.push({
+      ...g,
+      actorKeys: aKeys,
+      actorNames: aNames.length ? aNames : (g.actorNames || []),
+      memberCount: aKeys.length
+    });
+  }
+  fbPortalState.groups = nextGroups;
+
+  if (fbPortalState.propertyId && fbPortalState.intentSyncedPropId !== fbPortalState.propertyId) {
+    fbPortalState.intentSyncedPropId = fbPortalState.propertyId;
+    fbPortalState.groupIntentFilter = fbPortalState.listingType === 'sale' ? 'sale' : 'rent';
+    fbPortalState.userManuallyPickedGroups = false;
+  }
+
+  const validIds = new Set(nextGroups.map(g => String(g.id)));
+  for (const gid of Array.from(fbPortalState.selectedGroups.keys())) {
+    if (!validIds.has(gid)) fbPortalState.selectedGroups.delete(gid);
+  }
+  if ((fbPortalState.selectedGroups.size === 0 || !fbPortalState.userManuallyPickedGroups) && nextGroups.length > 0) {
+    autoPickPortalGroupsByIntent();
+  }
+  updatePortalIntentTabsUI();
+  renderRevidGroupsList();
+  updatePortalPreviewFromChannels();
 }
 
 function populatePortalActAsOptions(account) {
@@ -2535,8 +2579,37 @@ async function initRevidGroupEngine(forceGroups = false) {
   const statusEl = $('fbGroupEngineStatus');
   const accSel = $('fbGroupAccountSelect');
   const dashLink = $('fbGroupDashboardLink');
-  const candidates = await resolveRevidEngineCandidates();
+  const mode = $('fbGroupNodeSelect')?.value || fbPortalState.nodeMode || 'auto';
+  fbPortalState.nodeMode = mode;
 
+  if (dashLink) dashLink.href = fbPortalState.posterNode?.tunnelUrl || fbPortalState.activeEngineUrl || DEFAULT_SERVER50_TUNNEL_URL;
+
+  // Fast path (Server 50 / Auto): skip /poster-node & massive /api/state probes — go straight through cached group-pool!
+  if (mode !== 'local') {
+    if (!forceGroups && fbPortalState.allPoolGroups.length > 0 && fbPortalState.groupActors.length > 0 && (Date.now() - fbPortalState.groupPoolLoadedAt < 90000)) {
+      fbPortalState.engineOnline = true;
+      if (dot) dot.className = 'fb-mode-dot online';
+      if (statusBadge) statusBadge.className = 'fb-status-indicator online';
+      if (statusEl) statusEl.innerHTML = `<b>Máy chủ 50 · 24/7</b> · ${fbPortalState.groupActors.filter(a => !a.sessionExpired && (a.groupCount || 0) > 0).length} kênh sẵn sàng`;
+      renderPortalGroupActors();
+      applyPortalLocalActorSelection();
+      updatePortalPublishButtonState();
+      return;
+    }
+    try {
+      await loadRevidAccountGroups('', forceGroups);
+      if (fbPortalState.groupActors.length > 0) {
+        fbPortalState.engineOnline = true;
+        if (dot) dot.className = 'fb-mode-dot online';
+        if (statusBadge) statusBadge.className = 'fb-status-indicator online';
+        if (statusEl) statusEl.innerHTML = `<b>Máy chủ 50 · 24/7</b> · ${fbPortalState.groupActors.filter(a => !a.sessionExpired && (a.groupCount || 0) > 0).length} kênh sẵn sàng`;
+        updatePortalPublishButtonState();
+        return;
+      }
+    } catch (_) {}
+  }
+
+  const candidates = await resolveRevidEngineCandidates();
   let connectedSt = null;
   for (const cand of candidates) {
     try {
@@ -2547,8 +2620,6 @@ async function initRevidGroupEngine(forceGroups = false) {
       break;
     } catch (_) {}
   }
-
-  if (dashLink) dashLink.href = fbPortalState.activeEngineUrl || DEFAULT_SERVER50_TUNNEL_URL;
 
   if (connectedSt) {
     fbPortalState.engineOnline = true;
@@ -2570,106 +2641,116 @@ async function initRevidGroupEngine(forceGroups = false) {
     }
     await loadRevidAccountGroups(fbPortalState.selectedAccountId, forceGroups);
   } else {
-    // Fallback via Fourland serverless proxy even if direct CORS/LAN failed
-    try {
-      await loadRevidAccountGroups('', forceGroups);
-      if (fbPortalState.groupActors.length > 0) {
-        fbPortalState.engineOnline = true;
-        if (dot) dot.className = 'fb-mode-dot online';
-        if (statusBadge) statusBadge.className = 'fb-status-indicator online';
-        if (statusEl) statusEl.innerHTML = `<b>Máy chủ 50 · 24/7</b> · Đã kết nối kho nhóm đa kênh`;
-      } else {
-        throw new Error('offline');
-      }
-    } catch (_) {
-      fbPortalState.engineOnline = false;
-      if (dot) dot.className = 'fb-mode-dot offline';
-      if (statusBadge) statusBadge.className = 'fb-status-indicator offline';
-      if (statusEl) statusEl.innerHTML = `Chưa kết nối được Máy chủ 50 (8889) hoặc Local (8788)`;
-      const box = $('fbGroupListBox');
-      if (box) box.innerHTML = `<div class="fb-group-empty">Không kết nối được dịch vụ đăng nhóm trên <b>Máy chủ 50 (8889)</b>.</div>`;
-    }
+    fbPortalState.engineOnline = false;
+    if (dot) dot.className = 'fb-mode-dot offline';
+    if (statusBadge) statusBadge.className = 'fb-status-indicator offline';
+    if (statusEl) statusEl.innerHTML = `Chưa kết nối được Máy chủ 50 (8889) hoặc Local (8788)`;
+    const box = $('fbGroupListBox');
+    if (box) box.innerHTML = `<div class="fb-group-empty">Không kết nối được dịch vụ đăng nhóm trên <b>Máy chủ 50 (8889)</b>.</div>`;
   }
   updatePortalPublishButtonState();
 }
 
 async function loadRevidAccountGroups(_accountId, fresh = false) {
   const box = $('fbGroupListBox');
-  if (!box) return;
-  box.innerHTML = `<div class="fb-group-empty">Đang gộp kho nhóm từ các kênh đã chọn…</div>`;
-  try {
-    let reqKeys = Array.from(fbPortalState.selectedActorKeys);
-    const fetchGroupPool = async (keys, isFresh) => {
-      if (fbPortalState.nodeMode === 'local') {
-        return revidEngineApi('POST', '/api/fourland/group-pool', { actorKeys: keys, fresh: isFresh });
-      }
-      try {
-        const proxyRes = await api('/api/admin/v1/facebook/publish', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer fourland-preview-cms' },
-          body: JSON.stringify({ action: 'group-pool', actorKeys: keys, fresh: isFresh })
-        });
-        if (proxyRes?.data && Array.isArray(proxyRes.data.actors)) return proxyRes.data;
-      } catch (_) {}
-      return revidEngineApi('POST', '/api/fourland/group-pool', { actorKeys: keys, fresh: isFresh });
-    };
-    let pool = await fetchGroupPool(reqKeys, fresh);
-
-    if (pool && Array.isArray(pool.actors)) {
-      fbPortalState.groupActors = pool.actors;
-      const expiredKeySet = new Set(pool.actors.filter(a => a.sessionExpired || (a.groupCount || 0) <= 0).map(a => a.key));
-      for (const k of Array.from(fbPortalState.selectedActorKeys)) {
-        if (expiredKeySet.has(k)) fbPortalState.selectedActorKeys.delete(k);
-      }
-      // Default selection on first load: select all active personal profiles that have groups so load is balanced out of the box!
-      if (fbPortalState.selectedActorKeys.size === 0 && pool.actors.length > 0) {
-        const profileActors = pool.actors.filter(a => a.type === 'profile' && !a.sessionExpired && (a.groupCount || 0) > 0);
-        const anyActors = pool.actors.filter(a => !a.sessionExpired && (a.groupCount || 0) > 0);
-        const initKeys = profileActors.length > 0
-          ? profileActors.map(a => a.key)
-          : (anyActors.length > 0 ? [anyActors[0].key] : [pool.actors[0].key]);
-        initKeys.forEach(k => fbPortalState.selectedActorKeys.add(k));
-        const curSel = Array.isArray(pool.selectedActorKeys) ? pool.selectedActorKeys : [];
-        if (initKeys.length !== curSel.length || initKeys.some(k => !curSel.includes(k))) {
-          pool = (await fetchGroupPool(initKeys, false).catch(() => null)) || pool;
-        }
-      }
-      const firstKey = Array.from(fbPortalState.selectedActorKeys)[0] || '';
-      const [firstAccId, firstActAs = ''] = firstKey.split('::');
-      if (firstAccId) fbPortalState.selectedAccountId = firstAccId;
-      fbPortalState.selectedActAs = firstActAs;
-      renderPortalGroupActors();
-
-      fbPortalState.groups = Array.isArray(pool.groups) ? pool.groups : [];
-      fbPortalState.poolCounts = pool.counts || { all: fbPortalState.groups.length, rent: 0, sale: 0 };
-
-      // Auto-set filter to Rent or Sale matching the current property once per property
-      if (fbPortalState.propertyId && fbPortalState.intentSyncedPropId !== fbPortalState.propertyId) {
-        fbPortalState.intentSyncedPropId = fbPortalState.propertyId;
-        fbPortalState.groupIntentFilter = fbPortalState.listingType === 'sale' ? 'sale' : 'rent';
-        fbPortalState.userManuallyPickedGroups = false;
-      }
-
-      // Prune any selected groups no longer in the merged pool
-      const validIds = new Set(fbPortalState.groups.map(g => String(g.id)));
-      for (const gid of Array.from(fbPortalState.selectedGroups.keys())) {
-        if (!validIds.has(gid)) fbPortalState.selectedGroups.delete(gid);
-      }
-
-      if ((fbPortalState.selectedGroups.size === 0 || !fbPortalState.userManuallyPickedGroups) && fbPortalState.groups.length > 0) {
-        autoPickPortalGroupsByIntent();
-      }
-
-      updatePortalIntentTabsUI();
-      renderRevidGroupsList();
-      updatePortalPreviewFromChannels();
-      return;
-    }
-
-    throw new Error('Không đọc được dữ liệu nhóm từ Máy 50');
-  } catch (err) {
-    box.innerHTML = `<div class="fb-group-empty">Không tải được danh sách nhóm: ${escapeHtml(err.message)}</div>`;
+  if (!fresh && fbPortalState.allPoolGroups.length > 0 && fbPortalState.groupActors.length > 0 && (Date.now() - fbPortalState.groupPoolLoadedAt < 90000)) {
+    renderPortalGroupActors();
+    applyPortalLocalActorSelection();
+    return;
   }
+  if (!fresh && fbPortalState.groupPoolInFlight) {
+    return fbPortalState.groupPoolInFlight;
+  }
+  if (box && !fbPortalState.groups.length) {
+    box.innerHTML = `<div class="fb-group-empty">Đang tải nhanh kho nhóm đa kênh…</div>`;
+  }
+  const runner = (async () => {
+    try {
+      const reqKeys = Array.from(fbPortalState.selectedActorKeys);
+      const fetchGroupPool = async (keys, isFresh) => {
+        if (fbPortalState.nodeMode === 'local') {
+          return revidEngineApi('POST', '/api/fourland/group-pool', { actorKeys: keys, fresh: isFresh });
+        }
+        try {
+          const proxyRes = await api('/api/admin/v1/facebook/publish', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer fourland-preview-cms' },
+            body: JSON.stringify({ action: 'group-pool', actorKeys: keys, fresh: isFresh })
+          });
+          if (proxyRes?.data && Array.isArray(proxyRes.data.actors)) return proxyRes.data;
+        } catch (_) {}
+        return revidEngineApi('POST', '/api/fourland/group-pool', { actorKeys: keys, fresh: isFresh });
+      };
+      let pool = await fetchGroupPool(reqKeys, fresh);
+
+      if (pool && Array.isArray(pool.actors)) {
+        fbPortalState.groupActors = pool.actors;
+        fbPortalState.engineOnline = true;
+        const expiredKeySet = new Set(pool.actors.filter(a => a.sessionExpired || (a.groupCount || 0) <= 0).map(a => a.key));
+        for (const k of Array.from(fbPortalState.selectedActorKeys)) {
+          if (expiredKeySet.has(k)) fbPortalState.selectedActorKeys.delete(k);
+        }
+        if (fbPortalState.selectedActorKeys.size === 0 && pool.actors.length > 0) {
+          const profileActors = pool.actors.filter(a => a.type === 'profile' && !a.sessionExpired && (a.groupCount || 0) > 0);
+          const anyActors = pool.actors.filter(a => !a.sessionExpired && (a.groupCount || 0) > 0);
+          const initKeys = profileActors.length > 0
+            ? profileActors.map(a => a.key)
+            : (anyActors.length > 0 ? [anyActors[0].key] : [pool.actors[0].key]);
+          initKeys.forEach(k => fbPortalState.selectedActorKeys.add(k));
+          if (!Array.isArray(pool.allGroups) || !pool.allGroups.length) {
+            const curSel = Array.isArray(pool.selectedActorKeys) ? pool.selectedActorKeys : [];
+            if (initKeys.length !== curSel.length || initKeys.some(k => !curSel.includes(k))) {
+              pool = (await fetchGroupPool(initKeys, false).catch(() => null)) || pool;
+            }
+          }
+        }
+        const firstKey = Array.from(fbPortalState.selectedActorKeys)[0] || '';
+        const [firstAccId, firstActAs = ''] = firstKey.split('::');
+        if (firstAccId) fbPortalState.selectedAccountId = firstAccId;
+        fbPortalState.selectedActAs = firstActAs;
+
+        if (Array.isArray(pool.allGroups) && pool.allGroups.length > 0) {
+          fbPortalState.allPoolGroups = pool.allGroups;
+          fbPortalState.groupPoolLoadedAt = Date.now();
+          renderPortalGroupActors();
+          applyPortalLocalActorSelection();
+          return;
+        }
+
+        renderPortalGroupActors();
+        fbPortalState.groups = Array.isArray(pool.groups) ? pool.groups : [];
+        fbPortalState.poolCounts = pool.counts || { all: fbPortalState.groups.length, rent: 0, sale: 0 };
+
+        if (fbPortalState.propertyId && fbPortalState.intentSyncedPropId !== fbPortalState.propertyId) {
+          fbPortalState.intentSyncedPropId = fbPortalState.propertyId;
+          fbPortalState.groupIntentFilter = fbPortalState.listingType === 'sale' ? 'sale' : 'rent';
+          fbPortalState.userManuallyPickedGroups = false;
+        }
+
+        const validIds = new Set(fbPortalState.groups.map(g => String(g.id)));
+        for (const gid of Array.from(fbPortalState.selectedGroups.keys())) {
+          if (!validIds.has(gid)) fbPortalState.selectedGroups.delete(gid);
+        }
+
+        if ((fbPortalState.selectedGroups.size === 0 || !fbPortalState.userManuallyPickedGroups) && fbPortalState.groups.length > 0) {
+          autoPickPortalGroupsByIntent();
+        }
+
+        updatePortalIntentTabsUI();
+        renderRevidGroupsList();
+        updatePortalPreviewFromChannels();
+        return;
+      }
+
+      throw new Error('Không đọc được dữ liệu nhóm từ Máy 50');
+    } catch (err) {
+      if (box) box.innerHTML = `<div class="fb-group-empty">Không tải được danh sách nhóm: ${escapeHtml(err.message)}</div>`;
+    } finally {
+      fbPortalState.groupPoolInFlight = null;
+    }
+  })();
+  if (!fresh) fbPortalState.groupPoolInFlight = runner;
+  return runner;
 }
 
 function renderRevidGroupsList() {
@@ -2706,31 +2787,33 @@ function renderRevidGroupsList() {
     return `
       <label class="fb-group-item social-group-item ${isChecked ? 'checked' : ''}" data-gid="${escapeHtml(gid)}" title="${escapeHtml(actorHint ? `${g.name} · ${actorHint}` : g.name)}">
         <input type="checkbox" value="${escapeHtml(gid)}" ${isChecked ? 'checked' : ''}>
-        ${g.picture ? `<img src="${escapeHtml(g.picture)}" alt="" referrerpolicy="no-referrer" onerror="this.style.display='none'">` : `<span class="fb-grp-ph">G</span>`}
+        ${g.picture ? `<img src="${escapeHtml(g.picture)}" alt="" width="20" height="20" loading="lazy" decoding="async" fetchpriority="low" referrerpolicy="no-referrer" onerror="this.style.display='none'">` : `<span class="fb-grp-ph">G</span>`}
         <span class="fb-grp-name social-group-name">${escapeHtml(g.name)}</span>
         ${sharedBadge}${badgeHtml}
       </label>
     `;
   }).join('');
 
-  box.querySelectorAll('.fb-group-item').forEach(row => {
-    const cb = row.querySelector('input[type="checkbox"]');
-    cb.onchange = () => {
-      fbPortalState.userManuallyPickedGroups = true;
-      const gid = row.dataset.gid;
-      const gObj = (fbPortalState.groups || []).find(x => String(x.id) === gid);
-      if (cb.checked && gObj) {
-        fbPortalState.selectedGroups.set(gid, { id: gObj.id, name: gObj.name });
-      } else {
-        fbPortalState.selectedGroups.delete(gid);
-      }
-      row.classList.toggle('checked', cb.checked);
-      if (countEl) countEl.textContent = String(fbPortalState.selectedGroups.size);
-      updateGroupRotationEta();
-      updatePortalPublishButtonState();
-      updatePortalPreviewFromChannels();
-    };
-  });
+  box.onchange = (e) => {
+    const cb = e.target;
+    if (!cb || cb.type !== 'checkbox') return;
+    const row = cb.closest('.fb-group-item');
+    if (!row) return;
+    fbPortalState.userManuallyPickedGroups = true;
+    const gid = row.dataset.gid;
+    const gObj = (fbPortalState.groups || []).find(x => String(x.id) === gid);
+    if (cb.checked && gObj) {
+      fbPortalState.selectedGroups.set(gid, { id: gObj.id, name: gObj.name });
+    } else {
+      fbPortalState.selectedGroups.delete(gid);
+    }
+    row.classList.toggle('checked', cb.checked);
+    const liveCountEl = $('fbGroupPickedCount');
+    if (liveCountEl) liveCountEl.textContent = String(fbPortalState.selectedGroups.size);
+    updateGroupRotationEta();
+    updatePortalPublishButtonState();
+    updatePortalPreviewFromChannels();
+  };
 
   updateGroupRotationEta();
   updatePortalPublishButtonState();
@@ -2948,7 +3031,7 @@ function renderFacebookPortalChannels() {
         { pageId: '106656702112510', name: 'Ngọc Nhà Tốt', isDefault: false },
         { pageId: 'profile:acc_5f43157de5020f44', name: 'FB · Nguyễn Ngọc', avatarUrl: 'https://graph.facebook.com/100023413875667/picture?type=large', isDefault: false },
         { pageId: 'profile:acc_4285d32cedffb51f', name: 'FB · Nguyễn Bích Ngọc', avatarUrl: 'https://graph.facebook.com/100004410069738/picture?type=large', isDefault: false },
-        { pageId: 'profile:acc_b9004ab45df614b1', name: 'FB · Trâm Nhà Tốt SG', avatarUrl: 'https://graph.facebook.com/61583090257924/picture?type=large', isDefault: false },
+        { pageId: 'profile:acc_27f816e68b109c33', name: 'FB · Trâm Nhà Tốt SG', avatarUrl: 'https://graph.facebook.com/61583352946170/picture?type=large', isDefault: false },
         { pageId: '61583865746141', name: 'TRAM NHA TOT SG', avatarUrl: 'https://graph.facebook.com/61583865746141/picture?type=large', isDefault: false },
         { pageId: '100063820399874', name: 'Vinhomes Green Paradise', isDefault: false },
         { pageId: '61560150341552', name: 'Alpha - Giải Pháp Không Gian Sáng Tạo', isDefault: false },
@@ -3130,14 +3213,43 @@ function updatePortalPreviewFromChannels() {
   }
 }
 
+function extractInstantPortalImages(propertyId) {
+  const row = (state.rows || []).find(r => String(r?.property_id || r?.id) === String(propertyId));
+  const fromRow = Array.isArray(row?.images)
+    ? row.images.filter(Boolean)
+    : (Array.isArray(row?.property_images)
+        ? row.property_images.map(i => i?.public_url || i?.url || i).filter(Boolean)
+        : (row?.cover_image ? [row.cover_image] : []));
+  if (fromRow.length) return fromRow;
+  if (String(state.currentPropertyId) === String(propertyId)) {
+    const domImgs = [...document.querySelectorAll('.thumbs img')].map(el => el.src).filter(Boolean);
+    if (domImgs.length) return domImgs;
+    const main = $('mainImage');
+    if (main?.src && !main.parentElement?.classList.contains('no-photo')) return [main.src];
+  }
+  return [];
+}
+
 async function openFacebookStudio(propertyId, updateUrl = true) {
+  const prevPropId = fbPortalState.propertyId;
   fbPortalState.propertyId = propertyId;
   const dialog = $('facebookPostDialog');
   if (!dialog) return;
   if (updateUrl) syncPortalFbUrl(propertyId, fbPortalState.mode || 'page');
 
+  // Phase 0 (0ms): Hydrate photos & title immediately from in-memory property before network round-trip
+  if (prevPropId !== propertyId || !fbPortalState.allImages.length) {
+    const instantImgs = extractInstantPortalImages(propertyId);
+    if (instantImgs.length) {
+      fbPortalState.allImages = instantImgs;
+      fbPortalState.selectedImages = new Set(instantImgs);
+    }
+  }
+  const rotNameInput = $('fbGroupRotName');
+  if (rotNameInput) rotNameInput.value = `BĐS Fourland · ${propertyId}`;
+
   const statusNote = $('fbPublishStatus');
-  if (statusNote) statusNote.textContent = 'Đang chuẩn bị bài viết…';
+  if (statusNote) statusNote.textContent = 'Đang chuẩn bị nhanh bài viết…';
   const submitBtn = $('fbSubmitBtn');
   if (submitBtn) {
     submitBtn.disabled = false;
@@ -3146,7 +3258,15 @@ async function openFacebookStudio(propertyId, updateUrl = true) {
 
   if (!dialog.open) dialog.showModal();
   renderFacebookPortalChannels();
+  if (fbPortalState.allImages.length) {
+    renderFacebookPhotoGrid();
+    renderFacebookPreviewGallery();
+  }
   setFacebookPortalMode(fbPortalState.mode);
+  // Warm group pool in parallel even if starting on Page tab so clicking Nhóm tab is 0ms!
+  if (fbPortalState.mode !== 'group') {
+    loadRevidAccountGroups('', false).catch(() => {});
+  }
   refreshPortalQueueBadge();
   await loadFacebookDraft(propertyId, fbPortalState.tone);
 }
@@ -3157,20 +3277,98 @@ function closeFacebookStudio() {
   syncPortalFbUrl(fbPortalState.propertyId, null);
 }
 
-async function loadFacebookDraft(propertyId, tone = 'hot', targetPageId = null, regenerate = false) {
-  fbPortalState.tone = tone;
+function applyPortalDraftPayload(propertyId, tone, data) {
+  if (data.posterNode && typeof data.posterNode === 'object') {
+    fbPortalState.posterNode = { ...fbPortalState.posterNode, ...data.posterNode };
+  }
+  fbPortalState.content = data.content || '';
+  fbPortalState.fullContent = data.content || '';
+  fbPortalState.listingType = data.listingType || (/thuê|triệu\/tháng/i.test(data.content || '') ? 'rent' : 'sale');
+  if (fbPortalState.groups.length > 0 && fbPortalState.intentSyncedPropId !== propertyId) {
+    fbPortalState.intentSyncedPropId = propertyId;
+    fbPortalState.groupIntentFilter = fbPortalState.listingType === 'sale' ? 'sale' : 'rent';
+    fbPortalState.userManuallyPickedGroups = false;
+    autoPickPortalGroupsByIntent();
+    if (fbPortalState.mode === 'group') renderRevidGroupsList();
+  }
+  fbPortalState.threadsContent = data.threadsContent || condensePortalThreadsText(data.content || '', 465);
+  fbPortalState.isThreadsEditorActive = false;
+  fbPortalState.variants = Array.isArray(data.variants) && data.variants.length >= 4
+    ? data.variants.slice(0, 4)
+    : [data.content || '', data.content || '', data.content || '', data.content || ''];
+  fbPortalState.activeVariantIdx = 0;
+  if (Array.isArray(data.images)) {
+    fbPortalState.allImages = data.images;
+    fbPortalState.selectedImages = new Set(fbPortalState.allImages);
+  }
+  if (Array.isArray(data.pages) && data.pages.length > 0) {
+    fbPortalState.pages = data.pages;
+  }
+
+  const rotNameInput = $('fbGroupRotName');
+  if (rotNameInput && !rotNameInput.value.trim()) {
+    rotNameInput.value = `BĐS Fourland · ${propertyId}`;
+  }
+
+  if (data.pageId && fbPortalState.selectedPageIds.size === 0) {
+    fbPortalState.selectedPageIds.add(String(data.pageId));
+    fbPortalState.selectedPageId = String(data.pageId);
+  }
+  fbPortalState.pageName = data.pageName || 'Fanpage Facebook';
+
+  renderFacebookPortalChannels();
+
   const contentInput = $('fbPostContent');
   const previewText = $('fbPreviewText');
-  const waitText = regenerate ? 'AI đang viết phiên bản mới… (khoảng 15–30 giây)' : 'Đang sinh nội dung bài viết với AI… (khoảng 15–30 giây, lần sau mở lại sẽ có ngay)';
-  if (contentInput) contentInput.value = waitText;
-  if (previewText) previewText.textContent = waitText;
+  const activeText = fbPortalState.mode === 'group'
+    ? (fbPortalState.variants[fbPortalState.activeVariantIdx] || fbPortalState.content)
+    : fbPortalState.content;
+  if (contentInput) contentInput.value = activeText;
+  if (previewText) {
+    previewText.textContent = fbPortalState.mode === 'group'
+      ? resolveSpintaxPreview(activeText)
+      : activeText;
+  }
+  syncPortalThreadsEditorState();
+  document.querySelectorAll('[data-fb-var]').forEach(tab => {
+    tab.classList.toggle('active', Number(tab.dataset.fbVar) === fbPortalState.activeVariantIdx);
+  });
+
+  renderFacebookPhotoGrid();
+  renderFacebookPreviewGallery();
+
+  const statusNote = $('fbPublishStatus');
+  if (statusNote) {
+    const pName = fbPortalState.pageName || 'Fanpage';
+    statusNote.textContent = data.aiPending && fbPortalState.mode === 'page'
+      ? `✨ Sẵn sàng đăng ngay lên ${pName} · AI đang trau chuốt câu chữ…`
+      : `Sẵn sàng đăng lên Fanpage ${pName}`;
+  }
+}
+
+async function loadFacebookDraft(propertyId, tone = 'hot', targetPageId = null, regenerate = false) {
+  fbPortalState.tone = tone;
+  const polishToken = ++fbPortalState.aiPolishSeq;
+  const includeLink = $('fbIncludeLink')?.checked ?? true;
+  const cacheKey = `${propertyId}|${tone}|${includeLink ? '1' : '0'}`;
+  const contentInput = $('fbPostContent');
+  const previewText = $('fbPreviewText');
 
   document.querySelectorAll('[data-fb-tone]').forEach(chip => {
     chip.classList.toggle('active', chip.dataset.fbTone === tone);
   });
 
+  if (!regenerate && fbPortalState.draftCache.has(cacheKey)) {
+    const cachedData = fbPortalState.draftCache.get(cacheKey);
+    applyPortalDraftPayload(propertyId, tone, cachedData);
+    if (!cachedData.aiPending) return;
+  } else {
+    const waitText = regenerate ? 'AI đang viết phiên bản mới…' : 'Đang tải nhanh nội dung bài viết…';
+    if (contentInput) contentInput.value = waitText;
+    if (previewText) previewText.textContent = waitText;
+  }
+
   try {
-    const includeLink = $('fbIncludeLink')?.checked ?? true;
     const res = await api('/api/admin/v1/facebook/draft', {
       method: 'POST',
       headers: {
@@ -3183,71 +3381,51 @@ async function loadFacebookDraft(propertyId, tone = 'hot', targetPageId = null, 
         tone,
         includeLink,
         regenerate,
+        fast: !regenerate,
         pageId: targetPageId || fbPortalState.selectedPageId || undefined
       })
     });
     const data = res.data || {};
+    fbPortalState.draftCache.set(cacheKey, data);
+    if (fbPortalState.propertyId !== propertyId || fbPortalState.tone !== tone) return;
+    applyPortalDraftPayload(propertyId, tone, data);
 
-    if (data.posterNode && typeof data.posterNode === 'object') {
-      fbPortalState.posterNode = { ...fbPortalState.posterNode, ...data.posterNode };
-    }
-    fbPortalState.content = data.content || '';
-    fbPortalState.fullContent = data.content || '';
-    fbPortalState.listingType = data.listingType || (/thuê|triệu\/tháng/i.test(data.content || '') ? 'rent' : 'sale');
-    if (fbPortalState.mode === 'group' && fbPortalState.groups.length > 0 && fbPortalState.intentSyncedPropId !== propertyId) {
-      fbPortalState.intentSyncedPropId = propertyId;
-      fbPortalState.groupIntentFilter = fbPortalState.listingType === 'sale' ? 'sale' : 'rent';
-      fbPortalState.userManuallyPickedGroups = false;
-      autoPickPortalGroupsByIntent();
-      renderRevidGroupsList();
-    }
-    fbPortalState.threadsContent = data.threadsContent || condensePortalThreadsText(data.content || '', 465);
-    fbPortalState.isThreadsEditorActive = false;
-    fbPortalState.variants = Array.isArray(data.variants) && data.variants.length >= 4
-      ? data.variants.slice(0, 4)
-      : [data.content || '', data.content || '', data.content || '', data.content || ''];
-    fbPortalState.activeVariantIdx = 0;
-    fbPortalState.allImages = data.images || [];
-    fbPortalState.pages = Array.isArray(data.pages) && data.pages.length > 0 ? data.pages : [];
-
-    const rotNameInput = $('fbGroupRotName');
-    if (rotNameInput && !rotNameInput.value.trim()) {
-      rotNameInput.value = `BĐS Fourland · ${propertyId}`;
-    }
-
-    // Nếu chưa có page nào được chọn hoặc page ID từ server
-    if (data.pageId && fbPortalState.selectedPageIds.size === 0) {
-      fbPortalState.selectedPageIds.add(String(data.pageId));
-      fbPortalState.selectedPageId = String(data.pageId);
-    }
-    fbPortalState.pageName = data.pageName || 'Fanpage Facebook';
-
-    renderFacebookPortalChannels();
-
-    // Default: select ALL images automatically
-    fbPortalState.selectedImages = new Set(fbPortalState.allImages);
-
-    const activeText = fbPortalState.mode === 'group'
-      ? (fbPortalState.variants[fbPortalState.activeVariantIdx] || fbPortalState.content)
-      : fbPortalState.content;
-    if (contentInput) contentInput.value = activeText;
-    if (previewText) {
-      previewText.textContent = fbPortalState.mode === 'group'
-        ? resolveSpintaxPreview(activeText)
-        : activeText;
-    }
-    syncPortalThreadsEditorState();
-    document.querySelectorAll('[data-fb-var]').forEach(tab => {
-      tab.classList.toggle('active', Number(tab.dataset.fbVar) === fbPortalState.activeVariantIdx);
-    });
-
-    renderFacebookPhotoGrid();
-    renderFacebookPreviewGallery();
-
-    const statusNote = $('fbPublishStatus');
-    if (statusNote) {
-      const pName = fbPortalState.pageName || 'Fanpage';
-      statusNote.textContent = `Sẵn sàng đăng lên Fanpage ${pName}`;
+    // Phase 2: Non-blocking background AI polish (never blocks user or overwrites manual edits)
+    if (!regenerate && data.aiPending) {
+      const fastSnapshot = data.content || '';
+      api('/api/admin/v1/facebook/draft', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer fourland-preview-cms'
+        },
+        body: JSON.stringify({
+          action: 'draft',
+          propertyId,
+          tone,
+          includeLink,
+          aiOnly: true
+        })
+      }).then(aiRes => {
+        const aiData = aiRes?.data;
+        if (!aiData?.content) return;
+        const upgraded = { ...data, content: aiData.content, threadsContent: aiData.threadsContent || data.threadsContent, generator: aiData.generator, aiPending: false };
+        fbPortalState.draftCache.set(cacheKey, upgraded);
+        if (polishToken !== fbPortalState.aiPolishSeq || fbPortalState.propertyId !== propertyId || fbPortalState.tone !== tone) return;
+        fbPortalState.fullContent = aiData.content;
+        if (aiData.threadsContent) fbPortalState.threadsContent = aiData.threadsContent;
+        const inp = $('fbPostContent');
+        const prev = $('fbPreviewText');
+        if (fbPortalState.mode === 'page' && !fbPortalState.isThreadsEditorActive && inp && inp.value === fastSnapshot) {
+          fbPortalState.content = aiData.content;
+          inp.value = aiData.content;
+          if (prev) prev.textContent = aiData.content;
+        }
+        const stNote = $('fbPublishStatus');
+        if (stNote && fbPortalState.mode === 'page') {
+          stNote.textContent = `Sẵn sàng đăng lên Fanpage ${fbPortalState.pageName || 'Fanpage'}`;
+        }
+      }).catch(() => {});
     }
   } catch (error) {
     if (contentInput) contentInput.value = `Lỗi tải nội dung: ${error.message}`;
@@ -3268,7 +3446,7 @@ function renderFacebookPhotoGrid() {
     const isSelected = fbPortalState.selectedImages.has(imgUrl);
     item.className = `fb-portal-photo-item ${isSelected ? 'selected' : ''}`;
     item.innerHTML = `
-      <img src="${escapeHtml(imgUrl)}" alt="Ảnh ${index + 1}">
+      <img src="${escapeHtml(imgUrl)}" alt="Ảnh ${index + 1}" decoding="async" ${index >= 4 ? 'loading="lazy" fetchpriority="low"' : ''}>
       <div class="fb-portal-photo-check">✓</div>
     `;
 
@@ -4099,7 +4277,11 @@ if ($('btnFbGroupActorSelectAll')) {
       fbPortalState.selectedActorKeys.add(pool[0].key);
     }
     renderPortalGroupActors();
-    loadRevidAccountGroups(fbPortalState.selectedAccountId, false);
+    if (fbPortalState.allPoolGroups.length > 0) {
+      applyPortalLocalActorSelection();
+    } else {
+      loadRevidAccountGroups(fbPortalState.selectedAccountId, false);
+    }
   };
 }
 document.querySelectorAll('[data-fb-grp-intent]').forEach(btn => {
@@ -4113,7 +4295,11 @@ document.querySelectorAll('[data-fb-grp-intent]').forEach(btn => {
   };
 });
 if ($('fbGroupSearchInput')) {
-  $('fbGroupSearchInput').oninput = () => renderRevidGroupsList();
+  let portalGrpSearchTimer = null;
+  $('fbGroupSearchInput').oninput = () => {
+    clearTimeout(portalGrpSearchTimer);
+    portalGrpSearchTimer = setTimeout(renderRevidGroupsList, 100);
+  };
 }
 if ($('btnFbGroupPickAll')) {
   $('btnFbGroupPickAll').onclick = () => {

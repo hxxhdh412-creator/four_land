@@ -4184,7 +4184,14 @@ body.role-unlocked .listing-photo img {
   letter-spacing: 0 !important;
   cursor: pointer;
   user-select: none;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 32px;
   transition: all 0.12s ease;
+}
+@supports not (content-visibility: auto) {
+  .fb-group-item {
+    contain: layout style paint;
+  }
 }
 .fb-group-item:hover {
   border-color: #b8c7be;

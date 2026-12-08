@@ -144,37 +144,50 @@ function normalizeLegacyAccountName(raw = "") {
   return cleaned;
 }
 
+function resolvePosterEndpoints(node) {
+  const n = node || DEFAULT_POSTER_NODE;
+  const raw = [n.tunnelUrl, n.lanUrl].filter(Boolean).map((u) => String(u).replace(/\/+$/, ""));
+  if (!process.env.VERCEL) return raw;
+  const publicOnly = raw.filter((u) => !/^http:\/\/(?:192\.168\.|10\.|127\.)/i.test(u));
+  return publicOnly.length > 0 ? publicOnly : raw;
+}
+
+let queueOverviewMemo = { at: 0, url: "", data: null };
+
 async function fetchQueueOverviewViaServer50({ posterNode, fetchImpl = fetch }) {
-  const node = posterNode || DEFAULT_POSTER_NODE;
-  const endpoints = [node.tunnelUrl, node.lanUrl].filter(Boolean).map((u) => String(u).replace(/\/+$/, ""));
-  const knownPages = await getFacebookPages({ fetchImpl }).catch(() => []);
-  const pageNameByS50Id = new Map();
-  for (const pg of Array.isArray(knownPages) ? knownPages : []) {
-    const pid = String(pg?.pageId || "").trim();
-    const s50 = String(pg?.server50PageId || pid).trim();
-    const name = String(pg?.name || "").trim();
-    if (!name || pid.startsWith("profile:") || pid.startsWith("threads:")) continue;
-    if (s50) pageNameByS50Id.set(s50, name);
-    if (pid) pageNameByS50Id.set(pid, name);
+  const endpoints = resolvePosterEndpoints(posterNode);
+  const useMemo = fetchImpl === fetch;
+  if (useMemo && queueOverviewMemo.data && endpoints[0] === queueOverviewMemo.url && Date.now() - queueOverviewMemo.at < 2500) {
+    return queueOverviewMemo.data;
   }
 
   let lastErr = null;
   for (const baseUrl of endpoints) {
     try {
-      const [res, rotsRes, accsRes] = await Promise.all([
+      const [knownPages, res, rotsRes, accsRes] = await Promise.all([
+        getFacebookPages({ fetchImpl }).catch(() => []),
         fetchImpl(`${baseUrl}/api/fourland/queue-overview`, {
           method: "GET",
-          signal: AbortSignal.timeout(12000)
+          signal: AbortSignal.timeout(10000)
         }),
         fetchImpl(`${baseUrl}/api/mk/rotations`, {
           method: "GET",
-          signal: AbortSignal.timeout(8000)
+          signal: AbortSignal.timeout(6000)
         }).catch(() => null),
         fetchImpl(`${baseUrl}/api/accounts`, {
           method: "GET",
-          signal: AbortSignal.timeout(8000)
+          signal: AbortSignal.timeout(6000)
         }).catch(() => null)
       ]);
+      const pageNameByS50Id = new Map();
+      for (const pg of Array.isArray(knownPages) ? knownPages : []) {
+        const pid = String(pg?.pageId || "").trim();
+        const s50 = String(pg?.server50PageId || pid).trim();
+        const name = String(pg?.name || "").trim();
+        if (!name || pid.startsWith("profile:") || pid.startsWith("threads:")) continue;
+        if (s50) pageNameByS50Id.set(s50, name);
+        if (pid) pageNameByS50Id.set(pid, name);
+      }
       const data = await res.json().catch(() => ({}));
       if (!res.ok || data.error) throw new Error(data.error || `Máy 50 (8889) trả về HTTP ${res.status}`);
 
@@ -236,6 +249,9 @@ async function fetchQueueOverviewViaServer50({ posterNode, fetchImpl = fetch }) 
         });
       }
 
+      if (useMemo) {
+        queueOverviewMemo = { at: Date.now(), url: baseUrl, data };
+      }
       return data;
     } catch (err) {
       if (/hết phiên đăng nhập/i.test(err?.message || "")) {
@@ -332,44 +348,100 @@ async function fetchCachedPageGroups(baseUrl, accId, s50PageId, { fresh = false,
   }
 }
 
+const GROUP_POOL_SNAPSHOT_TTL_MS = 90_000;
+const groupPoolSnapshotCache = new Map(); // baseUrl -> { at, actors, allGroups }
+
+function filterGroupsForSelectedActors(allGroups = [], selectedKeys = [], actorByKey = new Map()) {
+  const keySet = new Set(selectedKeys.map(String));
+  const out = [];
+  for (const g of allGroups) {
+    const matchedKeys = (Array.isArray(g.actorKeys) ? g.actorKeys : []).filter((k) => keySet.has(String(k)));
+    if (!matchedKeys.length) continue;
+    const matchedNames = matchedKeys
+      .map((k) => actorByKey.get(String(k))?.name || "")
+      .filter(Boolean);
+    out.push({
+      ...g,
+      actorKeys: matchedKeys,
+      actorNames: matchedNames.length ? matchedNames : (g.actorNames || []),
+      memberCount: matchedKeys.length
+    });
+  }
+  return out;
+}
+
+function resolveDefaultSelectedKeys(reqKeys, mergedActors, profileActors, actorByKey) {
+  let selectedKeys = reqKeys.filter((k) => {
+    const actor = actorByKey.get(k);
+    return actor && !actor.sessionExpired && Number(actor.groupCount || 0) > 0;
+  });
+  if (selectedKeys.length === 0 && mergedActors.length > 0) {
+    const defaultProfiles = profileActors.filter((a) => !a.sessionExpired && Number(a.groupCount || 0) > 0).map((a) => String(a.key));
+    const anyWithGroups = mergedActors.filter((a) => !a.sessionExpired && Number(a.groupCount || 0) > 0).map((a) => String(a.key));
+    selectedKeys = defaultProfiles.length > 0 ? defaultProfiles : (anyWithGroups.length > 0 ? [anyWithGroups[0]] : [String(mergedActors[0].key)]);
+  }
+  return selectedKeys;
+}
+
 async function fetchGroupPoolViaServer50({ payload, posterNode, fetchImpl = fetch }) {
-  const node = posterNode || DEFAULT_POSTER_NODE;
-  const endpoints = [node.tunnelUrl, node.lanUrl].filter(Boolean).map((u) => String(u).replace(/\/+$/, ""));
+  const endpoints = resolvePosterEndpoints(posterNode);
   const reqKeys = Array.isArray(payload?.actorKeys) ? payload.actorKeys.map((k) => String(k || "").trim()).filter(Boolean) : [];
   const fresh = Boolean(payload?.fresh);
+  const isLiveFetch = fetchImpl === fetch;
   let lastErr = null;
-
-  const knownPagesRaw = await getFacebookPages({ fetchImpl }).catch(() => []);
-  const candidateFanpages = (Array.isArray(knownPagesRaw) ? knownPagesRaw : []).filter((p) => {
-    const pid = String(p?.server50PageId || p?.pageId || "").trim();
-    return pid && !pid.startsWith("profile:") && !pid.startsWith("threads:");
-  });
-  const pageMetaByS50Id = new Map();
-  for (const pg of candidateFanpages) {
-    const s50Id = String(pg.server50PageId || pg.pageId).trim();
-    if (!pageMetaByS50Id.has(s50Id)) {
-      pageMetaByS50Id.set(s50Id, {
-        s50Id,
-        name: String(pg.name || "Fanpage").trim(),
-        avatarUrl: pg.avatarUrl || `https://graph.facebook.com/${pg.pageId || s50Id}/picture?type=large`
-      });
-    }
-  }
 
   for (const baseUrl of endpoints) {
     try {
-      const [poolRes, accRes] = await Promise.all([
+      if (isLiveFetch && !fresh) {
+        const snap = groupPoolSnapshotCache.get(baseUrl);
+        if (snap && Date.now() - snap.at < GROUP_POOL_SNAPSHOT_TTL_MS) {
+          const profileActors = snap.actors.filter((a) => a.type === "profile");
+          const actorByKey = new Map(snap.actors.map((a) => [String(a.key), a]));
+          const selectedKeys = resolveDefaultSelectedKeys(reqKeys, snap.actors, profileActors, actorByKey);
+          const filtered = filterGroupsForSelectedActors(snap.allGroups, selectedKeys, actorByKey);
+          return {
+            ok: true,
+            actors: snap.actors,
+            selectedActorKeys: selectedKeys,
+            groups: filtered,
+            allGroups: snap.allGroups,
+            counts: summarizeGroupPoolCounts(filtered)
+          };
+        }
+      }
+
+      // On live fetch, request full native pool ({}) once so all native actor groups are returned in a single round-trip
+      const initialPoolPayload = isLiveFetch && !fresh ? {} : (payload || {});
+      const [knownPagesRaw, poolRes, accRes] = await Promise.all([
+        getFacebookPages({ fetchImpl }).catch(() => []),
         fetchImpl(`${baseUrl}/api/fourland/group-pool`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload || {}),
-          signal: AbortSignal.timeout(20000)
+          body: JSON.stringify(initialPoolPayload),
+          signal: AbortSignal.timeout(15000)
         }),
         fetchImpl(`${baseUrl}/api/accounts?platform=facebook`, {
           method: "GET",
-          signal: AbortSignal.timeout(8000)
+          signal: AbortSignal.timeout(6000)
         }).catch(() => null)
       ]);
+
+      const candidateFanpages = (Array.isArray(knownPagesRaw) ? knownPagesRaw : []).filter((p) => {
+        const pid = String(p?.server50PageId || p?.pageId || "").trim();
+        return pid && !pid.startsWith("profile:") && !pid.startsWith("threads:");
+      });
+      const pageMetaByS50Id = new Map();
+      for (const pg of candidateFanpages) {
+        const s50Id = String(pg.server50PageId || pg.pageId).trim();
+        if (!pageMetaByS50Id.has(s50Id)) {
+          pageMetaByS50Id.set(s50Id, {
+            s50Id,
+            name: String(pg.name || "Fanpage").trim(),
+            avatarUrl: pg.avatarUrl || `https://graph.facebook.com/${pg.pageId || s50Id}/picture?type=large`
+          });
+        }
+      }
+
       const data = await poolRes.json().catch(() => ({}));
       if (!poolRes.ok || data.error) throw new Error(data.error || `Máy 50 (8889) trả về HTTP ${poolRes.status}`);
 
@@ -379,21 +451,25 @@ async function fetchGroupPoolViaServer50({ payload, posterNode, fetchImpl = fetc
       const accById = new Map(activeAccounts.map((a) => [String(a.id), a]));
 
       const rawActors = Array.isArray(data.actors) ? data.actors : [];
-      const nativeValidKeySet = new Set(
-        rawActors
-          .filter((a) => {
-            const [aid] = String(a?.key || "").split("::");
-            return (a?.groupCount || 0) > 0 && allFbAccById.get(aid)?.status !== "bad";
-          })
-          .map((a) => String(a.key))
-      );
+      const nativeValidKeys = rawActors
+        .filter((a) => {
+          const [aid] = String(a?.key || "").split("::");
+          return (a?.groupCount || 0) > 0 && allFbAccById.get(aid)?.status !== "bad";
+        })
+        .map((a) => String(a.key));
+      const nativeValidKeySet = new Set(nativeValidKeys);
 
-      // Check cached page groups across active FB accounts for all known Fanpages
-      const discoveredPageGroups = new Map(); // actorKey -> { accId, s50Id, name, avatarUrl, groups }
+      // Probe Fanpage groups ONLY on their matched owner account (5-6 probes instead of 18!)
+      const discoveredPageGroups = new Map();
       if (activeAccounts.length > 0 && pageMetaByS50Id.size > 0) {
         const probes = [];
-        for (const acc of activeAccounts) {
-          for (const [s50Id, meta] of pageMetaByS50Id.entries()) {
+        for (const [s50Id, meta] of pageMetaByS50Id.entries()) {
+          const expectedOwner = FANPAGE_OWNER_BY_ID[s50Id] || "";
+          const ownerMatches = expectedOwner
+            ? activeAccounts.filter((acc) => normalizeLegacyAccountName(acc.profileName || acc.label).toLowerCase() === expectedOwner.toLowerCase())
+            : [];
+          const candidateAccs = ownerMatches.length > 0 ? ownerMatches : activeAccounts;
+          for (const acc of candidateAccs) {
             const actorKey = `${acc.id}::${s50Id}`;
             const freshThis = fresh && reqKeys.includes(actorKey);
             probes.push(
@@ -413,7 +489,6 @@ async function fetchGroupPoolViaServer50({ payload, posterNode, fetchImpl = fetc
         await Promise.all(probes);
       }
 
-      // Build unified actors: Profiles first, then Fanpages (deduped by s50Id, keeping highest groupCount)
       const profileActors = [];
       const pageActorsByS50 = new Map();
 
@@ -467,23 +542,87 @@ async function fetchGroupPoolViaServer50({ payload, posterNode, fetchImpl = fetc
       const sortedPageActors = [...pageActorsByS50.values()].sort((a, b) => Number(b.groupCount || 0) - Number(a.groupCount || 0));
       const mergedActors = [...profileActors, ...sortedPageActors];
       const actorByKey = new Map(mergedActors.map((a) => [String(a.key), a]));
-
-      // Determine effective selected actor keys (excluding expired sessions)
-      let selectedKeys = reqKeys.filter((k) => {
-        const actor = actorByKey.get(k);
-        return actor && !actor.sessionExpired && Number(actor.groupCount || 0) > 0;
-      });
-      if (selectedKeys.length === 0 && mergedActors.length > 0) {
-        const defaultProfiles = profileActors.filter((a) => !a.sessionExpired && Number(a.groupCount || 0) > 0).map((a) => String(a.key));
-        const anyWithGroups = mergedActors.filter((a) => !a.sessionExpired && Number(a.groupCount || 0) > 0).map((a) => String(a.key));
-        selectedKeys = defaultProfiles.length > 0 ? defaultProfiles : (anyWithGroups.length > 0 ? [anyWithGroups[0]] : [String(mergedActors[0].key)]);
-      }
+      const selectedKeys = resolveDefaultSelectedKeys(reqKeys, mergedActors, profileActors, actorByKey);
 
       const nativeSelected = selectedKeys.filter((k) => nativeValidKeySet.has(k));
       const extraSelected = selectedKeys.filter((k) => !nativeValidKeySet.has(k));
 
-      let baseGroups = Array.isArray(data.groups) ? data.groups : [];
+      let allNativeGroups = Array.isArray(data.groups) ? data.groups : [];
       const currentServerSelected = Array.isArray(data.selectedActorKeys) ? data.selectedActorKeys.map(String) : [];
+
+      if (isLiveFetch && !fresh) {
+        // Ensure we have ALL native actors' groups in 1 pass so we can cache the full catalog
+        if (
+          nativeValidKeys.length > 0 &&
+          (nativeValidKeys.length !== currentServerSelected.length || nativeValidKeys.some((k) => !currentServerSelected.includes(k)))
+        ) {
+          const resAll = await fetchImpl(`${baseUrl}/api/fourland/group-pool`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ actorKeys: nativeValidKeys, fresh: false }),
+            signal: AbortSignal.timeout(15000)
+          }).catch(() => null);
+          if (resAll && resAll.ok) {
+            const dAll = await resAll.json().catch(() => null);
+            if (dAll && Array.isArray(dAll.groups)) allNativeGroups = dAll.groups;
+          }
+        }
+
+        const fullMap = new Map();
+        for (const g of allNativeGroups) {
+          const gid = String(g?.id || "").trim();
+          if (!gid) continue;
+          const aKeys = Array.isArray(g.actorKeys) && g.actorKeys.length ? [...g.actorKeys] : [...nativeValidKeys];
+          fullMap.set(gid, {
+            ...g,
+            id: gid,
+            intent: g.intent || classifyServerGroupIntent(g.name),
+            actorKeys: aKeys,
+            actorNames: aKeys.map((k) => actorByKey.get(String(k))?.name || "").filter(Boolean),
+            memberCount: aKeys.length
+          });
+        }
+        for (const item of discoveredPageGroups.values()) {
+          if (!item.groups.length) continue;
+          const aName = actorByKey.get(item.key)?.name || item.name;
+          for (const g of item.groups) {
+            const gid = String(g?.id || "").trim();
+            if (!gid) continue;
+            const existing = fullMap.get(gid);
+            if (existing) {
+              if (!existing.actorKeys.includes(item.key)) existing.actorKeys.push(item.key);
+              if (!existing.actorNames.includes(aName)) existing.actorNames.push(aName);
+              existing.memberCount = existing.actorKeys.length;
+            } else {
+              fullMap.set(gid, {
+                id: gid,
+                name: String(g.name || gid),
+                picture: g.picture || "",
+                intent: classifyServerGroupIntent(g.name),
+                approval: g.approval || "unknown",
+                actorKeys: [item.key],
+                actorNames: [aName],
+                memberCount: 1
+              });
+            }
+          }
+        }
+        const allGroups = [...fullMap.values()];
+        groupPoolSnapshotCache.set(baseUrl, { at: Date.now(), actors: mergedActors, allGroups });
+        const filtered = filterGroupsForSelectedActors(allGroups, selectedKeys, actorByKey);
+        return {
+          ...data,
+          ok: true,
+          actors: mergedActors,
+          selectedActorKeys: selectedKeys,
+          groups: filtered,
+          allGroups,
+          counts: summarizeGroupPoolCounts(filtered)
+        };
+      }
+
+      // Fresh or custom fetchImpl (unit tests) path
+      let baseGroups = allNativeGroups;
       if (
         nativeSelected.length > 0 &&
         (nativeSelected.length !== currentServerSelected.length || nativeSelected.some((k) => !currentServerSelected.includes(k)))
@@ -499,11 +638,11 @@ async function fetchGroupPoolViaServer50({ payload, posterNode, fetchImpl = fetc
           if (d2 && Array.isArray(d2.groups)) baseGroups = d2.groups;
         }
       } else if (nativeSelected.length === 0) {
-        // Prevent Server 50 fallback profile groups from leaking in when ONLY an enriched Fanpage is selected
         baseGroups = [];
       }
 
       if (extraSelected.length === 0 && nativeSelected.length > 0) {
+        if (fresh) groupPoolSnapshotCache.delete(baseUrl);
         return {
           ...data,
           actors: mergedActors,
@@ -556,6 +695,7 @@ async function fetchGroupPoolViaServer50({ payload, posterNode, fetchImpl = fetc
         }
       }
 
+      if (fresh) groupPoolSnapshotCache.delete(baseUrl);
       const mergedGroups = [...groupById.values()];
       return {
         ...data,
@@ -637,6 +777,7 @@ async function startGroupRotationViaServer50({ payload, posterNode, fetchImpl = 
 
 let cachedPosterNode = null;
 let cachedPosterNodeAt = 0;
+let posterAppSettingsMissing = false;
 
 function parsePosterNodeValue(raw) {
   if (!raw) return null;
@@ -648,49 +789,67 @@ function parsePosterNodeValue(raw) {
 }
 
 async function getPosterNodeConfig(request = supabaseRequest) {
-  if (cachedPosterNode && Date.now() - cachedPosterNodeAt < 30_000) {
+  const useCache = request === supabaseRequest;
+  if (useCache && cachedPosterNode && Date.now() - cachedPosterNodeAt < 120_000) {
     return cachedPosterNode;
   }
 
-  // 1. Try app_settings (key/value)
-  try {
-    const appRes = await request("app_settings?select=key,value&key=eq.facebook_poster_node&limit=1");
-    const parsed = parsePosterNodeValue(appRes?.data?.[0]?.value);
-    if (parsed) {
-      cachedPosterNode = { ...DEFAULT_POSTER_NODE, ...parsed };
-      cachedPosterNodeAt = Date.now();
-      return cachedPosterNode;
-    }
-  } catch (_) {}
-
-  // 2. Try SYSTEM_APP_SETTINGS row in properties.data_json (guaranteed table in production Supabase!)
+  // 1. Primary guaranteed table: SYSTEM_APP_SETTINGS row in properties.data_json (avoids 970ms 404 on missing app_settings!)
   try {
     const sysRes = await request("properties?select=property_id,data_json&property_id=eq.SYSTEM_APP_SETTINGS&limit=1");
     const parsed = parsePosterNodeValue(sysRes?.data?.[0]?.data_json?.facebook_poster_node);
     if (parsed) {
-      cachedPosterNode = { ...DEFAULT_POSTER_NODE, ...parsed };
-      cachedPosterNodeAt = Date.now();
-      return cachedPosterNode;
+      const merged = { ...DEFAULT_POSTER_NODE, ...parsed };
+      if (useCache) {
+        cachedPosterNode = merged;
+        cachedPosterNodeAt = Date.now();
+      }
+      return merged;
     }
   } catch (_) {}
+
+  // 2. Fallback app_settings (key/value)
+  if (!useCache || !posterAppSettingsMissing) {
+    try {
+      const appRes = await request("app_settings?select=key,value&key=eq.facebook_poster_node&limit=1");
+      const parsed = parsePosterNodeValue(appRes?.data?.[0]?.value);
+      if (parsed) {
+        const merged = { ...DEFAULT_POSTER_NODE, ...parsed };
+        if (useCache) {
+          cachedPosterNode = merged;
+          cachedPosterNodeAt = Date.now();
+        }
+        return merged;
+      }
+    } catch (err) {
+      if (useCache && /app_settings/i.test(String(err?.message || ""))) posterAppSettingsMissing = true;
+    }
+  }
 
   // 3. Fallback legacy cms_settings
   try {
     const res = await request("cms_settings?select=setting_value&setting_key=eq.facebook_poster_node&limit=1");
     const parsed = parsePosterNodeValue(res?.data?.[0]?.setting_value);
     if (parsed) {
-      cachedPosterNode = { ...DEFAULT_POSTER_NODE, ...parsed };
-      cachedPosterNodeAt = Date.now();
-      return cachedPosterNode;
+      const merged = { ...DEFAULT_POSTER_NODE, ...parsed };
+      if (useCache) {
+        cachedPosterNode = merged;
+        cachedPosterNodeAt = Date.now();
+      }
+      return merged;
     }
   } catch (_) {}
 
-  cachedPosterNode = { ...DEFAULT_POSTER_NODE };
-  cachedPosterNodeAt = Date.now();
-  return cachedPosterNode;
+  const fallback = { ...DEFAULT_POSTER_NODE };
+  if (useCache) {
+    cachedPosterNode = fallback;
+    cachedPosterNodeAt = Date.now();
+  }
+  return fallback;
 }
 
 async function savePosterNodeConfig(patch = {}, request = supabaseRequest) {
+  const useCache = request === supabaseRequest;
   const current = await getPosterNodeConfig(request);
   const next = {
     ...current,
@@ -700,24 +859,12 @@ async function savePosterNodeConfig(patch = {}, request = supabaseRequest) {
     ...(patch.host ? { host: String(patch.host).trim() } : {}),
     updatedAt: new Date().toISOString()
   };
-  cachedPosterNode = next;
-  cachedPosterNodeAt = Date.now();
+  if (useCache) {
+    cachedPosterNode = next;
+    cachedPosterNodeAt = Date.now();
+  }
 
   let savedPrimary = false;
-  try {
-    const appRes = await request("app_settings", {
-      method: "POST",
-      headers: { Prefer: "resolution=merge-duplicates,return=representation" },
-      prefer: "resolution=merge-duplicates",
-      body: [{
-        key: "facebook_poster_node",
-        value: JSON.stringify(next),
-        updated_at: next.updatedAt
-      }]
-    });
-    if (appRes) savedPrimary = true;
-  } catch (_) {}
-
   try {
     const sysRow = await request("properties?select=property_id,data_json&property_id=eq.SYSTEM_APP_SETTINGS&limit=1").catch(() => null);
     const existingData = (sysRow?.data?.[0]?.data_json) || {};
@@ -747,6 +894,24 @@ async function savePosterNodeConfig(patch = {}, request = supabaseRequest) {
     });
     savedPrimary = true;
   } catch (_) {}
+
+  if (!savedPrimary && (!useCache || !posterAppSettingsMissing)) {
+    try {
+      const appRes = await request("app_settings", {
+        method: "POST",
+        headers: { Prefer: "resolution=merge-duplicates,return=representation" },
+        prefer: "resolution=merge-duplicates",
+        body: [{
+          key: "facebook_poster_node",
+          value: JSON.stringify(next),
+          updated_at: next.updatedAt
+        }]
+      });
+      if (appRes) savedPrimary = true;
+    } catch (err) {
+      if (useCache && /app_settings/i.test(String(err?.message || ""))) posterAppSettingsMissing = true;
+    }
+  }
 
   if (!savedPrimary) {
     try {
@@ -783,13 +948,13 @@ async function filterReachableDraftImages(rawUrls = [], { fetchImpl = fetch } = 
       try {
         let res = await fetchImpl(url, {
           method: "HEAD",
-          signal: AbortSignal.timeout(2500)
+          signal: AbortSignal.timeout(1200)
         });
         if (res && res.status === 405) {
           res = await fetchImpl(url, {
             method: "GET",
             headers: { Range: "bytes=0-0" },
-            signal: AbortSignal.timeout(2500)
+            signal: AbortSignal.timeout(1200)
           });
         }
         return res && res.ok ? url : null;
@@ -850,26 +1015,64 @@ function createHandler({
           return res.status(400).json({ ok: false, error: { message: "Thiếu mã bất động sản" } });
         }
 
-        const result = await request(`properties?select=*,property_images(*)&property_id=eq.${encodeURIComponent(propertyId)}&limit=1`);
+        const tone = body.tone || "hot";
+        const includeLink = body.includeLink !== false;
+        const linkUrl = includeLink ? "https://www.fourland.vn" : "";
+
+        // Background AI-only polish path (non-blocking Phase 2 after instant draft)
+        if (body.aiOnly === true) {
+          const result = await request(`properties?select=*,property_images(*)&property_id=eq.${encodeURIComponent(propertyId)}&limit=1`);
+          const property = result.data?.[0];
+          if (!property) {
+            return res.status(404).json({ ok: false, error: { message: "Không tìm thấy bất động sản" } });
+          }
+          const copy = await writer(property, {
+            tone,
+            includeLink,
+            regenerate: body.regenerate === true
+          });
+          const threadsContent = buildThreadsCopy(property, { tone, link: linkUrl });
+          return res.status(200).json({
+            ok: true,
+            data: {
+              propertyId,
+              tone,
+              content: copy.content,
+              threadsContent,
+              generator: copy.generator,
+              cached: Boolean(copy.cached),
+              aiPending: false,
+              aiWarning: copy.aiError ? "AI tạm lỗi, đã dùng bộ viết dự phòng" : undefined
+            }
+          });
+        }
+
+        const [result, availablePages, posterNode] = await Promise.all([
+          request(`properties?select=*,property_images(*)&property_id=eq.${encodeURIComponent(propertyId)}&limit=1`),
+          getFacebookPages(),
+          getPosterNodeConfig(request)
+        ]);
         const property = result.data?.[0];
         if (!property) {
           return res.status(404).json({ ok: false, error: { message: "Không tìm thấy bất động sản" } });
         }
 
-        const targetPage = (body.pageId ? await getFacebookPageById(body.pageId) : null) || await getDefaultFacebookPage();
-        const availablePages = await getFacebookPages();
-
-        const tone = body.tone || "hot";
-        const copy = await writer(property, {
-          tone,
-          includeLink: body.includeLink !== false,
-          regenerate: body.regenerate === true
-        });
+        const targetPage =
+          (body.pageId ? availablePages.find((p) => p.pageId === body.pageId || p.id === body.pageId || p.server50PageId === body.pageId) || await getFacebookPageById(body.pageId) : null) ||
+          availablePages.find((p) => p.isDefault) ||
+          await getDefaultFacebookPage();
 
         const rawImages = (property.property_images || []).map((img) => img.public_url).filter(Boolean);
-        const images = await filterReachableDraftImages(rawImages, { fetchImpl: imageFetchImpl });
-        const includeLink = body.includeLink !== false;
-        const linkUrl = includeLink ? "https://www.fourland.vn" : "";
+        const [copy, images] = await Promise.all([
+          writer(property, {
+            tone,
+            includeLink,
+            regenerate: body.regenerate === true,
+            ...(body.fast && !body.regenerate ? { fast: true } : {})
+          }),
+          filterReachableDraftImages(rawImages, { fetchImpl: imageFetchImpl })
+        ]);
+
         const variants = buildRuleBasedVariants(property, {
           link: linkUrl
         });
@@ -877,8 +1080,6 @@ function createHandler({
           tone,
           link: linkUrl
         });
-
-        const posterNode = await getPosterNodeConfig(request);
         const listingType = isRentalProperty(property) ? "rent" : "sale";
 
         return res.status(200).json({
@@ -892,6 +1093,7 @@ function createHandler({
             variants,
             generator: copy.generator,
             cached: Boolean(copy.cached),
+            aiPending: Boolean(copy.aiPending),
             aiWarning: copy.aiError ? "AI tạm lỗi, đã dùng bộ viết dự phòng" : undefined,
             images,
             pageId: targetPage?.pageId,

@@ -788,3 +788,61 @@ test("buildSafePropertyDedupeKey never merges street-only addresses or rent vs s
   const kDup2 = buildSafePropertyDedupeKey({ property_id: "BDS-6", address: "123/4 Lê Văn Sỹ", district: "Phú Nhuận", price_text: "35 triệu/tháng" });
   assert.equal(kDup1, kDup2);
 });
+
+test("Facebook Studio draft supports instant fast:true phase without blocking on remote AI and aiOnly:true background polish", async () => {
+  const { createHandler } = require("../api/_cms-facebook");
+  const { writeFacebookCopy } = require("../server/ai-copywriter");
+  let llmCalls = 0;
+  const propRow = {
+    property_id: "BDS-FAST-1",
+    address: "45 Lê Văn Sỹ, Phường 13, Phú Nhuận",
+    district: "Phú Nhuận",
+    dimensions: "4x16",
+    structure: "1 trệt 2 lầu",
+    price_text: "28 triệu/tháng",
+    property_images: [{ public_url: "https://ehxyooqncswklijutcgc.supabase.co/storage/v1/object/public/property-images/BDS-FAST-1/1.jpg" }]
+  };
+
+  const handler = createHandler({
+    requireCmsImpl: async () => ({ id: "u1", role: "super_admin" }),
+    request: async (path) => {
+      if (path.includes("BDS-FAST-1")) return { data: [propRow] };
+      return { data: [] };
+    },
+    writer: (prop, opts) =>
+      writeFacebookCopy(prop, {
+        ...opts,
+        aiConfig: { provider: "openai", model: "gpt-4o-mini", key: "test-key" },
+        fetchImpl: async () => {
+          llmCalls += 1;
+          return {
+            ok: true,
+            json: async () => ({
+              choices: [{ message: { content: "🏡 NHÀ THUÊ ĐƯỜNG LÊ VĂN SỸ PHÚ NHUẬN\n\nGửi anh chị căn nhà cho thuê đường Lê Văn Sỹ, Phường 13, Phú Nhuận với diện tích 4x16, kết cấu 1 trệt 2 lầu thoáng đãng, dễ bố trí văn phòng hoặc gia đình ở lâu dài, khu vực trung tâm đi lại thuận tiện mỗi ngày.\n\n💰 Giá thuê: 28 triệu/tháng." } }]
+            })
+          };
+        }
+      })
+  });
+
+  let fastOut = null;
+  await handler(
+    { method: "POST", url: "/api/admin/v1/facebook/draft", headers: {}, body: { action: "draft", propertyId: "BDS-FAST-1", tone: "hot", fast: true } },
+    { status() { return this; }, json(b) { fastOut = b; return this; } }
+  );
+  assert.equal(fastOut.ok, true);
+  assert.equal(llmCalls, 0, "fast:true must not wait on remote LLM");
+  assert.equal(fastOut.data.aiPending, true);
+  assert.equal(fastOut.data.variants.length, 4);
+  assert.equal(fastOut.data.images.length, 1);
+
+  let aiOut = null;
+  await handler(
+    { method: "POST", url: "/api/admin/v1/facebook/draft", headers: {}, body: { action: "draft", propertyId: "BDS-FAST-1", tone: "hot", aiOnly: true } },
+    { status() { return this; }, json(b) { aiOut = b; return this; } }
+  );
+  assert.equal(aiOut.ok, true);
+  assert.equal(llmCalls, 1);
+  assert.equal(aiOut.data.generator, "ai");
+  assert.equal(aiOut.data.aiPending, false);
+});
