@@ -23,6 +23,17 @@ const DEFAULT_POSTER_NODE = {
   label: "Máy chủ 50 · Nhánh Fourland 24/7 (8889)"
 };
 
+const FANPAGE_OWNER_BY_ID = {
+  "104363431784609": "Nguyễn Bích Ngọc",
+  "100066639715025": "Nguyễn Bích Ngọc",
+  "106656702112510": "Nguyễn Ngọc",
+  "100083339924743": "Nguyễn Ngọc",
+  "100063820399874": "Nguyễn Ngọc",
+  "61560150341552": "Nguyễn Ngọc",
+  "61566534021649": "Nguyễn Ngọc",
+  "61583865746141": "Trâm Nhà Tốt SG"
+};
+
 async function publishViaServer50Poster({ content, imageUrls = [], pageId, pageName, scheduledAt = "", posterNode, waitMs = 45000 }) {
   const isMockFixture = (Array.isArray(imageUrls) ? imageUrls : []).some((u) => {
     try { return new URL(String(u)).hostname === "example.com"; } catch { return false; }
@@ -43,10 +54,49 @@ async function publishViaServer50Poster({ content, imageUrls = [], pageId, pageN
 
   const node = posterNode || DEFAULT_POSTER_NODE;
   const endpoints = [node.tunnelUrl, node.lanUrl].filter(Boolean).map((u) => String(u).replace(/\/+$/, ""));
+  const cleanPid = String(pageId || "").trim();
   let lastErr = null;
 
   for (const baseUrl of endpoints) {
     try {
+      let resolvedAccountId = "";
+      if (cleanPid && !cleanPid.startsWith("threads:")) {
+        const accRes = await fetch(`${baseUrl}/api/accounts?platform=facebook`, {
+          method: "GET",
+          signal: AbortSignal.timeout(4000)
+        }).catch(() => null);
+        const fbAccs = accRes && accRes.ok ? (await accRes.json().catch(() => [])) : [];
+        if (Array.isArray(fbAccs) && fbAccs.length > 0) {
+          let matched = null;
+          if (cleanPid.startsWith("profile:")) {
+            const reqAccId = cleanPid.slice("profile:".length);
+            matched = fbAccs.find((a) => String(a?.id) === reqAccId) || null;
+            if (!matched && pageName) {
+              const wantProf = normalizeLegacyAccountName(String(pageName).replace(/^FB\s*·\s*/i, "")).toLowerCase();
+              matched = fbAccs.find((a) => a?.status !== "bad" && normalizeLegacyAccountName(a.profileName || a.label).toLowerCase() === wantProf) ||
+                fbAccs.find((a) => normalizeLegacyAccountName(a.profileName || a.label).toLowerCase() === wantProf) || null;
+            }
+          } else {
+            const expectedOwner = FANPAGE_OWNER_BY_ID[cleanPid] || "";
+            matched =
+              fbAccs.find((a) => a?.status !== "bad" && (a.pages || []).some((p) => String(p?.id) === cleanPid)) ||
+              (expectedOwner
+                ? fbAccs.find((a) => a?.status !== "bad" && normalizeLegacyAccountName(a.profileName || a.label).toLowerCase() === expectedOwner.toLowerCase()) ||
+                  fbAccs.find((a) => normalizeLegacyAccountName(a.profileName || a.label).toLowerCase() === expectedOwner.toLowerCase())
+                : null) ||
+              fbAccs.find((a) => (a.pages || []).some((p) => String(p?.id) === cleanPid)) ||
+              null;
+          }
+          if (matched) {
+            if (matched.status === "bad") {
+              const ownerLabel = normalizeLegacyAccountName(matched.profileName || matched.label || "Facebook");
+              throw new Error(`Tài khoản quản trị kênh ${pageName || cleanPid} (${ownerLabel}) đang hết phiên đăng nhập trên Máy 50`);
+            }
+            resolvedAccountId = String(matched.id);
+          }
+        }
+      }
+
       const res = await fetch(`${baseUrl}/api/fourland/publish-page`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -55,6 +105,7 @@ async function publishViaServer50Poster({ content, imageUrls = [], pageId, pageN
           imageUrls,
           pageId,
           pageName,
+          ...(resolvedAccountId ? { accountId: resolvedAccountId } : {}),
           scheduledAt: scheduledAt || undefined,
           waitMs
         }),
@@ -76,6 +127,9 @@ async function publishViaServer50Poster({ content, imageUrls = [], pageId, pageN
         message: data.message || `Đã đăng bài thành công lên Fanpage ${pageName} (Máy 50 · 8889)!`
       };
     } catch (err) {
+      if (/hết phiên đăng nhập/i.test(err?.message || "")) {
+        throw err;
+      }
       lastErr = err;
     }
   }
@@ -166,7 +220,7 @@ async function fetchQueueOverviewViaServer50({ posterNode, fetchImpl = fetch }) 
           if (!profName || /^nick cá nhân$/i.test(profName)) {
             if (accId === "acc_7d96c28078d8a956" || accId === "acc_5f43157de5020f44") profName = "Nguyễn Ngọc";
             else if (accId === "acc_4285d32cedffb51f") profName = "Nguyễn Bích Ngọc";
-            else if (accId === "acc_b9004ab45df614b1") profName = "Trâm Nhà Tốt SG";
+            else if (accId === "acc_b9004ab45df614b1" || accId === "acc_27f816e68b109c33") profName = "Trâm Nhà Tốt SG";
             else if (bracketName) profName = bracketName;
           }
           if (!profName) {
@@ -184,6 +238,9 @@ async function fetchQueueOverviewViaServer50({ posterNode, fetchImpl = fetch }) 
 
       return data;
     } catch (err) {
+      if (/hết phiên đăng nhập/i.test(err?.message || "")) {
+        throw err;
+      }
       lastErr = err;
     }
   }
@@ -206,6 +263,9 @@ async function controlQueueViaServer50({ payload, posterNode }) {
       if (!res.ok || data.error) throw new Error(data.error || `Máy 50 (8889) trả về HTTP ${res.status}`);
       return data;
     } catch (err) {
+      if (/hết phiên đăng nhập/i.test(err?.message || "")) {
+        throw err;
+      }
       lastErr = err;
     }
   }
@@ -506,6 +566,9 @@ async function fetchGroupPoolViaServer50({ payload, posterNode, fetchImpl = fetc
         counts: summarizeGroupPoolCounts(mergedGroups)
       };
     } catch (err) {
+      if (/hết phiên đăng nhập/i.test(err?.message || "")) {
+        throw err;
+      }
       lastErr = err;
     }
   }
@@ -563,10 +626,10 @@ async function startGroupRotationViaServer50({ payload, posterNode, fetchImpl = 
       }
       return data;
     } catch (err) {
-      lastErr = err;
       if (/hết phiên đăng nhập/i.test(err?.message || "")) {
         throw err;
       }
+      lastErr = err;
     }
   }
   throw lastErr || new Error("Không kết nối được Nhánh Fourland trên Máy 50 (8889)");

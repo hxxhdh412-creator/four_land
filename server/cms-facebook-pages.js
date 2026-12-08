@@ -61,18 +61,18 @@ const INITIAL_PAGES = [
     updatedAt: "2026-11-25T00:00:00.000Z"
   },
   {
-    id: "profile:acc_b9004ab45df614b1",
-    pageId: "profile:acc_b9004ab45df614b1",
-    server50PageId: "profile:acc_b9004ab45df614b1",
+    id: "profile:acc_27f816e68b109c33",
+    pageId: "profile:acc_27f816e68b109c33",
+    server50PageId: "profile:acc_27f816e68b109c33",
     platform: "fb_profile",
     name: "FB · Trâm Nhà Tốt SG",
     token: "",
     isDefault: false,
     source: "server50-8889",
     category: "Trang cá nhân Facebook",
-    avatarUrl: "https://graph.facebook.com/61583090257924/picture?type=large",
+    avatarUrl: "https://graph.facebook.com/61583352946170/picture?type=large",
     createdAt: "2026-12-02T00:00:00.000Z",
-    updatedAt: "2026-12-02T00:00:00.000Z"
+    updatedAt: "2026-12-08T00:00:00.000Z"
   },
   {
     id: "61583865746141",
@@ -169,7 +169,11 @@ function dedupePages(rawPages = []) {
     if (!pid || !nameKey) continue;
 
     // Skip stale removed accounts if replaced
-    if (pid === "threads:acc_bad950fd100190ff" || pid === "profile:acc_7d96c28078d8a956") continue;
+    if (
+      pid === "threads:acc_bad950fd100190ff" ||
+      pid === "profile:acc_7d96c28078d8a956" ||
+      pid === "profile:acc_b9004ab45df614b1"
+    ) continue;
     const builtin = INITIAL_PAGES.find(
       (ip) =>
         ip.pageId === pid ||
@@ -430,7 +434,9 @@ async function fetchServer50Pages({ fetchImpl = fetch } = {}) {
             String(p.server50PageId || "") === pid ||
             normalizePageNameKey(p.name) === normName
         );
-        const keepId = existingIndex >= 0 ? dynamicPagesStore[existingIndex].pageId : pid;
+        const keepId = (pid.startsWith("profile:") || pid.startsWith("threads:"))
+          ? pid
+          : (existingIndex >= 0 ? dynamicPagesStore[existingIndex].pageId : pid);
         const pageObj = {
           id: keepId,
           pageId: keepId,
