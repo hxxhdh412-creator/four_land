@@ -134,7 +134,7 @@
   position: sticky;
   top: 0;
 }
-.social-studio :is(.fb-portal-group-section, .cms-fb-group-section) {
+.social-studio :is(.fb-portal-group-section, .cms-fb-group-section):not([hidden]) {
   display: grid;
   min-width: 0;
   gap: 8px;
@@ -1510,7 +1510,7 @@
   min-width: 0 !important;
   box-sizing: border-box !important;
 }
-.social-studio :is(.fb-portal-group-section, .cms-fb-group-section) {
+.social-studio :is(.fb-portal-group-section, .cms-fb-group-section):not([hidden]) {
   display: grid !important;
   grid-template-columns: minmax(0, 1fr) !important;
   width: 100% !important;
@@ -1901,4 +1901,9 @@
     padding: 0 5.5px;
     font-size: 10px;
   }
+}
+
+#facebookPostDialog.social-studio [hidden],
+.social-studio :is(.fb-portal-channel-section, .cms-fb-page-section, .fb-portal-group-section, .cms-fb-group-section, .fb-variant-tabs, .cms-fb-variant-tabs, .fb-portal-tone-chips, .cms-fb-tone-chips)[hidden] {
+  display: none !important;
 }
